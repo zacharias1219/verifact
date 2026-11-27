@@ -212,7 +212,9 @@ describe('atomic owner-only key writes', () => {
         const save = join(makeTempDir('vf-save-'), 'acl.txt');
         execFileSync('C:\\Windows\\System32\\icacls.exe', [file, '/save', save]);
         const sddl = readFileSync(save).toString('utf16le').split(/\r?\n/)[1]!.trim();
-        expect(sddl, mode).toMatch(new RegExp(`^D:P[A-Z]*\\(A;;FA;;;${sid}\\)$`));
+        // Windows renders the built-in Administrator (RID 500, the CI runner user) as the alias LA.
+        const owner = sid.endsWith('-500') ? `(?:${sid}|LA)` : sid;
+        expect(sddl, mode).toMatch(new RegExp(`^D:P[A-Z]*\\(A;;FA;;;${owner}\\)$`));
       }
     },
   );
