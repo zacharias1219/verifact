@@ -26,7 +26,13 @@ function encode(value: unknown, seen: Set<object>): string {
   seen.add(obj);
   try {
     if (Array.isArray(obj)) {
-      return `[${obj.map((v: unknown) => encode(v, seen)).join(',')}]`;
+      // Explicit index loop: Array.prototype.map skips holes and join() renders them as "", emitting invalid JSON.
+      const items: string[] = [];
+      for (let i = 0; i < obj.length; i++) {
+        if (!(i in obj)) throw new TypeError('canonical JSON: sparse array hole');
+        items.push(encode((obj as unknown[])[i], seen));
+      }
+      return `[${items.join(',')}]`;
     }
     const proto = Object.getPrototypeOf(obj) as unknown;
     if (proto !== Object.prototype && proto !== null) {

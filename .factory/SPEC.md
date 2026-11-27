@@ -30,7 +30,7 @@
 - **Cryptographic Verdict Signing:**
   - `vf init` generates an Ed25519 keypair via `node:crypto`.
   - The private key is sealed at rest via Windows DPAPI (`ProtectedData`) on Windows 11 and macOS Keychain on macOS (with strict owner-only ACL fallback in headless CI).
-  - Every task produces a canonical JSON record (`<task-id>.record.json`) and detached Ed25519 signature (`<task-id>.record.sig`), verifiable offline via `vf verify <task-id>`.
+  - Every task produces a canonical JSON record (`records/<task-id>/record.json`) and detached Ed25519 signature (`records/<task-id>/record.sig`), verifiable offline via `vf verify <task-id>`.
 
 ## 4. Core Engine, Room Drivers & Agent Mechanics
 - **Room Interface (`RoomDriver`):** 5-method contract (`create`, `copyIn`, `run`, `copyOut`, `destroy`).
@@ -62,7 +62,7 @@
 2. `vf prove`: Run the 7 Step 0 throwaway proofs and emit a signed platform readiness report.
 3. `vf init`: Register the current Git repository, create its external OS AppData Judge home, and initialize its Ed25519 DPAPI/Keychain signing key and `policy.json`.
 4. `vf run "<task>"`: Execute the full 8-step verified task loop (task record -> secret scan -> Examiner hidden-test approval gate -> dependency prep -> Builder loop [max 3 tries] -> patch risk screen -> offline Judge -> signed record + 1-page HTML & Markdown proof).
-5. `vf verify <task-id>`: Cryptographically verify `<task-id>.record.json` against `<task-id>.record.sig` and recompute artifact SHA-256 digests.
+5. `vf verify <task-id>`: Cryptographically verify `records/<task-id>/record.json` against `records/<task-id>/record.sig` and recompute artifact SHA-256 digests.
 6. `vf apply <task-id>`: Verify the signed record passed (`verdict === "pass"`) and cleanly apply the vetted patch to the user's working tree (never auto-commits, merges, or pushes).
 7. `vf list`: List task history, risk levels, verdicts (`pass`, `fail`, `could_not_check`), attempts, and costs from host records.
 8. `vf inspect <task-id>`: Display full proof details, pending check proposals, and stale-check warnings.
@@ -85,5 +85,5 @@
 5. **AC-5 (In-Room Judge Isolation & Strict Verdict Parsing):** The offline Judge container runs code under test as an unprivileged user while a root-owned runner executes hidden tests, verifies the exact expected test count, and returns a strictly parsed JSON verdict where `"could_not_check"` or forged stdout text (`"VERDICT: PASS"`) never counts as a pass.
 6. **AC-6 (Risk Classification & High-Risk Approval):** The controller classifies patches into `Low`, `Normal`, or `High` risk using deterministic path globs and size thresholds (`> 40` files or `> 1,500` lines), halting for explicit user approval whenever a patch touches High-Risk paths or dependency manifests/lockfiles.
 7. **AC-7 (Redacted Retries & Hard Circuit Breakers):** Failed Judge runs pass only the unmet requirement label and coarse failure category back to the Builder room, enforcing hard caps of 3 attempts, 10m Builder timeout, 5m Judge timeout, and `$2.50` reported spend.
-8. **AC-8 (Ed25519 Signed Record & 1-Page HTML/MD Proof):** Every run writes `<task-id>.record.json`, `<task-id>.record.sig`, `<task-id>.proof.md`, and self-contained `<task-id>.proof.html` reporting changed files, checked items, unchecked items, in-room check isolation level, risk tier, attempts, duration, and cost; `vf verify <task-id>` detects any single-byte edit to the record or patch.
+8. **AC-8 (Ed25519 Signed Record & 1-Page HTML/MD Proof):** Every run writes `records/<task-id>/record.json`, `records/<task-id>/record.sig`, `records/<task-id>/proof.md`, and self-contained `records/<task-id>/proof.html` reporting changed files, checked items, unchecked items, in-room check isolation level, risk tier, attempts, duration, and cost; `vf verify <task-id>` detects any single-byte edit to the record or patch.
 9. **AC-9 (11 Safety Attack Tests & Mistakes-to-Checks):** `vf attacks` runs all 11 adversarial attack tests (confirming each attack succeeds when its guard is disabled and fails when enabled), and repeated failures propose candidate checks in `pending-checks/` while flagging checks idle for 20+ runs.

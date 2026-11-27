@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -129,6 +129,65 @@ describe('macOS Keychain sealing (mocked security CLI)', () => {
     await writeSealedKey(file, privateKeyPem, opts);
     fake.items.clear();
     await expect(readSealedKey(file, opts)).rejects.toThrow(/unseal/i);
+  });
+});
+
+describe('atomic owner-only key writes', () => {
+  const recordingRunner = (icaclsCode: number) => {
+    const calls: string[] = [];
+    const runner: CommandRunner = async (cmd, args) => {
+      calls.push(cmd);
+      const name = cmd.split(/[\\/]/).pop()!.toLowerCase();
+      if (name === 'whoami.exe') return { code: 0, stdout: '"host\\u","S-1-5-21-1-2-3-1001"\n', stderr: '' };
+      if (name === 'icacls.exe') return { code: icaclsCode, stdout: '', stderr: icaclsCode ? 'Access is denied.' : '' };
+      return { code: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` };
+    };
+    return { runner, calls };
+  };
+
+  it('leaves no key file and no temp file when the ACL lockdown fails', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'judge-ed25519.sealed');
+    const { runner } = recordingRunner(5);
+    const { privateKeyPem } = generateSigningKeyPair();
+    await expect(writeSealedKey(file, privateKeyPem, { mode: 'acl', account: 'a', platform: 'win32', runner })).rejects.toThrow(/ACL/);
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it('keeps an existing key file untouched when a re-seal fails', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'judge-ed25519.sealed');
+    writeFileSync(file, 'previous');
+    const { runner } = recordingRunner(5);
+    await expect(
+      writeSealedKey(file, generateSigningKeyPair().privateKeyPem, { mode: 'acl', account: 'a', platform: 'win32', runner }),
+    ).rejects.toThrow(/ACL/);
+    expect(readdirSync(dir)).toEqual(['judge-ed25519.sealed']);
+    expect(readFileSync(file, 'utf8')).toBe('previous');
+  });
+
+  it('locks the temp file before it is renamed into place', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'judge-ed25519.sealed');
+    const { runner } = recordingRunner(0);
+    const { privateKeyPem } = generateSigningKeyPair();
+    await writeSealedKey(file, privateKeyPem, { mode: 'acl', account: 'a', platform: 'win32', runner });
+    expect(readdirSync(dir)).toEqual(['judge-ed25519.sealed']);
+    expect(await readSealedKey(file, { mode: 'acl', account: 'a', platform: 'win32', runner })).toBe(privateKeyPem);
+  });
+
+  it.runIf(process.platform === 'win32')('calls whoami, icacls, and powershell by their System32 paths', async () => {
+    const calls: string[] = [];
+    const spy: CommandRunner = (cmd, args, o) => {
+      calls.push(cmd);
+      return runCommand(cmd, args, o);
+    };
+    const file = join(makeTempDir(), 'judge-ed25519.sealed');
+    const opts = { mode: 'dpapi' as const, account: 'repo-abc', platform: 'win32' as const, runner: spy };
+    await writeSealedKey(file, generateSigningKeyPair().privateKeyPem, opts);
+    await readSealedKey(file, opts);
+    expect(calls.length).toBeGreaterThanOrEqual(4);
+    for (const c of calls) expect(c.toLowerCase()).toMatch(/\\system32\\(whoami|icacls|windowspowershell\\v1\.0\\powershell)\.exe$/);
   });
 });
 

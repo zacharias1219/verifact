@@ -38,13 +38,12 @@ export function writeSignedRecord(input: WriteRecordInput): string {
   }
   const dir = join(input.recordsDir, input.taskId);
   if (existsSync(dir)) throw new VfError(`record ${input.taskId} already exists; records are write-once`);
-  mkdirSync(dir, { mode: 0o700 });
+  // Serialize and sign everything before touching disk so a bad payload never leaves a half-written bundle.
+  const files = Object.entries(input.artifacts).map(
+    ([name, content]) => [name, Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8')] as const,
+  );
   const artifacts: Record<string, { sha256: string }> = {};
-  for (const [name, content] of Object.entries(input.artifacts)) {
-    const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
-    writeFileSync(join(dir, name), bytes, { flag: 'wx' });
-    artifacts[name] = { sha256: sha256Hex(bytes) };
-  }
+  for (const [name, bytes] of files) artifacts[name] = { sha256: sha256Hex(bytes) };
   const record = {
     schema: RECORD_SCHEMA,
     taskId: input.taskId,
@@ -53,8 +52,11 @@ export function writeSignedRecord(input: WriteRecordInput): string {
     artifacts,
   };
   const bytes = Buffer.from(canonicalize(record), 'utf8');
+  const signature = signBytes(bytes, input.privateKeyPem);
+  mkdirSync(dir, { mode: 0o700 });
+  for (const [name, content] of files) writeFileSync(join(dir, name), content, { flag: 'wx' });
   writeFileSync(join(dir, RECORD_FILE), bytes, { flag: 'wx' });
-  writeFileSync(join(dir, SIGNATURE_FILE), `${signBytes(bytes, input.privateKeyPem)}\n`, { flag: 'wx' });
+  writeFileSync(join(dir, SIGNATURE_FILE), `${signature}\n`, { flag: 'wx' });
   return dir;
 }
 

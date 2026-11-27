@@ -1,4 +1,4 @@
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { canonicalize } from '../../src/crypto/canonical-json.js';
@@ -119,6 +119,14 @@ describe('signed record bundles', () => {
     const r = verify('t-009');
     expect(r.ok).toBe(false);
     expect(r.reasons.join(' ')).toMatch(/artifact name/i);
+  });
+
+  it('refuses to sign a payload with a sparse array and leaves no bundle behind (QA strike 1 repro)', () => {
+    expect(() =>
+      // eslint-disable-next-line no-sparse-arrays
+      writeSignedRecord({ recordsDir, taskId: 't-sparse', payload: { checks: [1, , 3] }, artifacts: {}, ...keys }),
+    ).toThrow(TypeError);
+    expect(existsSync(join(recordsDir, 't-sparse'))).toBe(false);
   });
 
   it('refuses to write unsafe artifact names', () => {

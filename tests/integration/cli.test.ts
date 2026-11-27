@@ -201,7 +201,7 @@ describe('vf verify', () => {
 
 describe('vf doctor', () => {
   const fakeRunner = (missing: string[] = []): CommandRunner => async (cmd, args) => {
-    const name = cmd.split(/[\\/ ]/)[0]!.replace(/\.exe$/i, '');
+    const name = cmd.split(/[\\/]/).pop()!.split(' ')[0]!.replace(/\.exe$/i, '').toLowerCase();
     if (missing.includes(name)) return { code: 127, stdout: '', stderr: `${name}: not found` };
     if (name === 'git') return { code: 0, stdout: 'git version 2.45.0\n', stderr: '' };
     if (name === 'docker') return { code: 0, stdout: '27.1.0\n', stderr: '' };

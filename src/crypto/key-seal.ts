@@ -1,7 +1,8 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { VfError } from '../errors.js';
 import type { CommandRunner } from '../util/exec.js';
+import { windowsSystemBinary } from '../util/exec.js';
 
 export type KeyMode = 'dpapi' | 'keychain' | 'acl';
 
@@ -54,8 +55,17 @@ export async function writeSealedKey(file: string, privateKeyPem: string, opts: 
       envelope = { v: 1, mode: 'acl', pem: Buffer.from(privateKeyPem, 'utf8').toString('base64') };
       break;
   }
-  writeFileSync(file, JSON.stringify(envelope), { mode: 0o600 });
-  await restrictToOwner(file, opts);
+  // Write to a fresh temp file, lock it down, then atomically rename into place:
+  // a failed ACL call never leaves a readable key (or clobbers an existing one).
+  const tmp = `${file}.tmp-${randomBytes(6).toString('hex')}`;
+  try {
+    writeFileSync(tmp, JSON.stringify(envelope), { mode: 0o600, flag: 'wx' });
+    await restrictToOwner(tmp, opts);
+    renameSync(tmp, file);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 export async function readSealedKey(file: string, opts: SealOptions): Promise<string> {
@@ -145,7 +155,7 @@ async function dpapi(op: 'protect' | 'unprotect', opts: SealOptions, data: Buffe
 function runPowerShell(runner: CommandRunner, script: string, input: string) {
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
   return runner(
-    'powershell.exe',
+    windowsSystemBinary('WindowsPowerShell\\v1.0\\powershell.exe'),
     ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
     { input, timeoutMs: 60_000 },
   );
@@ -198,10 +208,10 @@ async function restrictToOwner(file: string, opts: SealOptions): Promise<void> {
     chmodSync(file, 0o600);
     return;
   }
-  const who = await opts.runner('whoami', ['/user', '/fo', 'csv', '/nh'], { timeoutMs: 15_000 });
+  const who = await opts.runner(windowsSystemBinary('whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { timeoutMs: 15_000 });
   const sid = /"(S-1-[0-9-]+)"/.exec(who.stdout)?.[1];
   if (who.code !== 0 || !sid) throw new VfError('could not resolve the current user SID to restrict key file access');
-  const r = await opts.runner('icacls', [file, '/inheritance:r', '/grant:r', `*${sid}:F`], { timeoutMs: 15_000 });
+  const r = await opts.runner(windowsSystemBinary('icacls.exe'), [file, '/inheritance:r', '/grant:r', `*${sid}:F`], { timeoutMs: 15_000 });
   if (r.code !== 0) throw new VfError(`could not restrict key file ACL: ${firstLine(r.stderr || r.stdout)}`);
 }
 

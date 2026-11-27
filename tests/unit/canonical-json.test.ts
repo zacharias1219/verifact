@@ -36,6 +36,14 @@ describe('canonicalize', () => {
     expect(() => canonicalize([1, undefined])).toThrow();
   });
 
+  it('rejects sparse array holes instead of emitting invalid JSON (QA strike 1 repro)', () => {
+    // eslint-disable-next-line no-sparse-arrays
+    expect(() => canonicalize([1, , 3])).toThrow(TypeError);
+    // eslint-disable-next-line no-sparse-arrays
+    expect(() => canonicalize({ checks: [, 'a'] })).toThrow(TypeError);
+    expect(() => canonicalize(new Array(2))).toThrow(TypeError);
+  });
+
   it('rejects cyclic structures', () => {
     const o: Record<string, unknown> = {};
     o.self = o;
