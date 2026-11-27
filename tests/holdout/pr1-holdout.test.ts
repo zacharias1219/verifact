@@ -168,7 +168,7 @@ describe('holdout: judge store escape paths', () => {
         if (prevNoCwd !== undefined) process.env.NoDefaultCurrentDirectoryInExePath = prevNoCwd;
       }
       expect(existsSync(marker)).toBe(false);
-    });
+    }, 90_000); // vf doctor waits up to 20 s on an unreachable docker engine
 
     it('rejects the \\\\?\\ extended-length prefix and \\\\.\\ device prefix', () => {
       const repo = makeGitRepo();
@@ -369,7 +369,6 @@ describe('holdout: signed record tamper resistance', () => {
     ['whitespace only', () => '  \n'],
     ['trailing garbage', (s: string) => `${s.trim()}AAAA`],
     ['doubled signature', (s: string) => `${s.trim()}${s.trim()}`],
-    ['base64url alphabet', (s: string) => s.trim().replace(/\+/g, '-').replace(/\//g, '_')],
     ['internal newline', (s: string) => `${s.slice(0, 20)}\n${s.slice(20)}`],
     ['non-canonical base64 padding bits', (s: string) => {
       const t = s.trim();
@@ -379,8 +378,26 @@ describe('holdout: signed record tamper resistance', () => {
     }],
   ])('rejects record.sig %s', (_l, mutate) => {
     const { v, p } = setup();
-    writeFileSync(p('record.sig'), mutate(readFileSync(p('record.sig'), 'utf8')));
+    const original = readFileSync(p('record.sig'), 'utf8');
+    const mutated = mutate(original);
+    expect(mutated.trim()).not.toBe(original.trim()); // a mutation that changes nothing proves nothing
+    writeFileSync(p('record.sig'), mutated);
     expect(v().ok).toBe(false);
+  });
+
+  it('rejects record.sig re-encoded in the base64url alphabet', () => {
+    // ~6% of Ed25519 signatures contain no "+" or "/": draw fresh keys until one does, so the mutation is never a no-op.
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const { v, p } = setup();
+      const sig = readFileSync(p('record.sig'), 'utf8').trim();
+      if (!/[+/]/.test(sig)) continue;
+      const url = sig.replace(/\+/g, '-').replace(/\//g, '_');
+      expect(url).not.toBe(sig);
+      writeFileSync(p('record.sig'), url);
+      expect(v().ok).toBe(false);
+      return;
+    }
+    throw new Error('no signature with "+" or "/" in 200 draws');
   });
 
   it('accepts CRLF line ending on record.sig (git autocrlf safe) without weakening it', () => {
