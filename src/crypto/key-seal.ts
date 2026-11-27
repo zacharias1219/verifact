@@ -1,5 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { chmodSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { VfError } from '../errors.js';
 import type { CommandRunner } from '../util/exec.js';
 import { windowsSystemBinary } from '../util/exec.js';
@@ -202,7 +204,24 @@ async function keychainUnseal(env: Record<string, unknown>, opts: SealOptions): 
 
 // ---------- helpers ----------
 
-/** Owner-only access: POSIX 0600, or an explicit single-owner DACL with inheritance removed on Windows. */
+/**
+ * Replaces the DACL with a protected descriptor holding exactly one ACE (owner SID, full control).
+ * `icacls /grant:r` alone keeps explicit creation ACEs (SYSTEM, Administrators, logon session).
+ */
+const OWNER_DACL_SCRIPT = `
+$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+try {
+  $lines = [Console]::In.ReadToEnd() -split "\`n"
+  $path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($lines[0].Trim()))
+  $sid = New-Object System.Security.Principal.SecurityIdentifier($lines[1].Trim())
+  $sec = New-Object System.Security.AccessControl.FileSecurity
+  $sec.SetAccessRuleProtection($true, $false)
+  $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+  [System.IO.File]::SetAccessControl($path, $sec)
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+`;
+
+/** Owner-only access: POSIX 0600, or a verified protected single-owner DACL on Windows. */
 async function restrictToOwner(file: string, opts: SealOptions): Promise<void> {
   if (opts.platform !== 'win32') {
     chmodSync(file, 0o600);
@@ -211,8 +230,28 @@ async function restrictToOwner(file: string, opts: SealOptions): Promise<void> {
   const who = await opts.runner(windowsSystemBinary('whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { timeoutMs: 15_000 });
   const sid = /"(S-1-[0-9-]+)"/.exec(who.stdout)?.[1];
   if (who.code !== 0 || !sid) throw new VfError('could not resolve the current user SID to restrict key file access');
-  const r = await opts.runner(windowsSystemBinary('icacls.exe'), [file, '/inheritance:r', '/grant:r', `*${sid}:F`], { timeoutMs: 15_000 });
+  const r = await runPowerShell(opts.runner, OWNER_DACL_SCRIPT, `${Buffer.from(file, 'utf8').toString('base64')}\n${sid}\n`);
   if (r.code !== 0) throw new VfError(`could not restrict key file ACL: ${firstLine(r.stderr || r.stdout)}`);
+  const sddl = await readDacl(file, opts.runner);
+  const m = /^D:([A-Z]*)\(A;;FA;;;(S-1-[0-9-]+)\)$/.exec(sddl);
+  if (!m || !m[1]!.includes('P') || m[2] !== sid) {
+    throw new VfError(`key file DACL is not owner-only after lockdown: ${sddl || '(unreadable)'}`);
+  }
+}
+
+/** Independent read-back of a file's DACL in SDDL form via `icacls /save` (UTF-16LE: name line, SDDL line). */
+async function readDacl(file: string, runner: CommandRunner): Promise<string> {
+  const dir = mkdtempSync(join(tmpdir(), 'vf-acl-'));
+  try {
+    const save = join(dir, 'acl.txt');
+    const r = await runner(windowsSystemBinary('icacls.exe'), [file, '/save', save], { timeoutMs: 15_000 });
+    if (r.code !== 0) return '';
+    return readFileSync(save).toString('utf16le').split(/\r?\n/)[1]?.trim() ?? '';
+  } catch {
+    return '';
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 function assertAccount(account: string): void {

@@ -133,17 +133,56 @@ describe('macOS Keychain sealing (mocked security CLI)', () => {
 });
 
 describe('atomic owner-only key writes', () => {
-  const recordingRunner = (icaclsCode: number) => {
+  const OWNER = 'S-1-5-21-1-2-3-1001';
+  /** Fake Windows tools: PowerShell applies the DACL (exit lockCode); `icacls /save` reports `savedSddl`. */
+  const recordingRunner = (lockCode: number, savedSddl = `D:PAI(A;;FA;;;${OWNER})`) => {
     const calls: string[] = [];
     const runner: CommandRunner = async (cmd, args) => {
       calls.push(cmd);
       const name = cmd.split(/[\\/]/).pop()!.toLowerCase();
-      if (name === 'whoami.exe') return { code: 0, stdout: '"host\\u","S-1-5-21-1-2-3-1001"\n', stderr: '' };
-      if (name === 'icacls.exe') return { code: icaclsCode, stdout: '', stderr: icaclsCode ? 'Access is denied.' : '' };
+      if (name === 'whoami.exe') return { code: 0, stdout: `"host\\u","${OWNER}"\n`, stderr: '' };
+      if (name === 'powershell.exe') return { code: lockCode, stdout: '', stderr: lockCode ? 'Access is denied.' : '' };
+      if (name === 'icacls.exe' && args[1] === '/save') {
+        writeFileSync(args[2]!, Buffer.from(`x\r\n${savedSddl}\r\n`, 'utf16le'));
+        return { code: 0, stdout: '', stderr: '' };
+      }
       return { code: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` };
     };
     return { runner, calls };
   };
+
+  it.each([
+    ['an extra SYSTEM ACE', `D:PAI(A;;FA;;;${OWNER})(A;;FA;;;SY)`],
+    ['a logon-session read ACE', `D:PAI(A;;FA;;;${OWNER})(A;;0x1200a9;;;S-1-5-5-0-1)`],
+    ['an unprotected DACL', `D:AI(A;;FA;;;${OWNER})`],
+    ['a non-owner single ACE', 'D:PAI(A;;FA;;;S-1-5-21-9-9-9-500)'],
+    ['less than full control', `D:PAI(A;;FR;;;${OWNER})`],
+  ])('fails closed and leaves nothing when the DACL read-back shows %s (Defect B)', async (_n, sddl) => {
+    const dir = makeTempDir();
+    const file = join(dir, 'judge-ed25519.sealed');
+    const { runner } = recordingRunner(0, sddl);
+    await expect(
+      writeSealedKey(file, generateSigningKeyPair().privateKeyPem, { mode: 'acl', account: 'a', platform: 'win32', runner }),
+    ).rejects.toThrow(/owner-only/i);
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it.runIf(process.platform === 'win32')(
+    'leaves exactly one owner full-control ACE even when the parent has no inheritable entries (Defect B, live)',
+    async () => {
+      const sid = /"(S-1-[0-9-]+)"/.exec(execFileSync('C:\\Windows\\System32\\whoami.exe', ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8' }))![1]!;
+      const dir = makeTempDir('vf-noinh-');
+      execFileSync('C:\\Windows\\System32\\icacls.exe', [dir, '/inheritance:r', '/grant:r', `*${sid}:F`]);
+      for (const mode of ['acl', 'dpapi'] as const) {
+        const file = join(dir, `${mode}.sealed`);
+        await writeSealedKey(file, generateSigningKeyPair().privateKeyPem, { mode, account: 'a', platform: 'win32', runner: runCommand });
+        const save = join(makeTempDir('vf-save-'), 'acl.txt');
+        execFileSync('C:\\Windows\\System32\\icacls.exe', [file, '/save', save]);
+        const sddl = readFileSync(save).toString('utf16le').split(/\r?\n/)[1]!.trim();
+        expect(sddl, mode).toMatch(new RegExp(`^D:P[A-Z]*\\(A;;FA;;;${sid}\\)$`));
+      }
+    },
+  );
 
   it('leaves no key file and no temp file when the ACL lockdown fails', async () => {
     const dir = makeTempDir();

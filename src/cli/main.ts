@@ -39,8 +39,13 @@ const HELP = [
   'Options: -h, --help   -v, --version',
 ].join('\n');
 
-export async function main(argv: string[], ctx: CliContext): Promise<number> {
+export async function main(argv: string[], baseCtx: CliContext): Promise<number> {
   const [command, ...rest] = argv;
+  // The invocation directory (and so the target repo's git tree) is never a source of programs to run.
+  const ctx: CliContext = {
+    ...baseCtx,
+    runner: (cmd, args, opts = {}) => baseCtx.runner(cmd, args, { ...opts, untrustedDirs: [...(opts.untrustedDirs ?? []), baseCtx.cwd] }),
+  };
   try {
     if (command === undefined) {
       ctx.err(HELP);

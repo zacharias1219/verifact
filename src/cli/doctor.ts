@@ -44,8 +44,7 @@ function nodeCheck(version: string): Check {
 }
 
 async function tool(ctx: CliContext, cmd: string, args: string[], fmt: (s: string) => string, missing: string): Promise<Check> {
-  // Windows npm shims (*.cmd) need a shell; the command string is fixed, never user input.
-  const r = await ctx.runner(cmd, args, { timeoutMs: 20_000, shell: ctx.platform === 'win32' && cmd === 'claude' });
+  const r = await ctx.runner(cmd, args, { timeoutMs: 20_000 });
   const line = r.stdout.trim().split(/\r?\n/)[0] ?? '';
   return r.code === 0 && line !== '' ? { ok: true, label: cmd, detail: fmt(line) } : { ok: false, label: cmd, detail: missing };
 }
