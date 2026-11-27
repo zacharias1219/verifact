@@ -134,14 +134,24 @@ describe('macOS Keychain sealing (mocked security CLI)', () => {
 
 describe('atomic owner-only key writes', () => {
   const OWNER = 'S-1-5-21-1-2-3-1001';
-  /** Fake Windows tools: PowerShell applies the DACL (exit lockCode); `icacls /save` reports `savedSddl`. */
-  const recordingRunner = (lockCode: number, savedSddl = `D:PAI(A;;FA;;;${OWNER})`) => {
+  /**
+   * Fake Windows tools: PowerShell applies the DACL (exit lockCode) and prints the expected owner-only
+   * SDDL as .NET renders it (`expected`); `icacls /save` reports `savedSddl`.
+   */
+  const recordingRunner = (
+    lockCode: number,
+    savedSddl = `D:PAI(A;;FA;;;${OWNER})`,
+    owner = OWNER,
+    expected = `D:P(A;;FA;;;${owner})`,
+  ) => {
     const calls: string[] = [];
     const runner: CommandRunner = async (cmd, args) => {
       calls.push(cmd);
       const name = cmd.split(/[\\/]/).pop()!.toLowerCase();
-      if (name === 'whoami.exe') return { code: 0, stdout: `"host\\u","${OWNER}"\n`, stderr: '' };
-      if (name === 'powershell.exe') return { code: lockCode, stdout: '', stderr: lockCode ? 'Access is denied.' : '' };
+      if (name === 'whoami.exe') return { code: 0, stdout: `"host\\u","${owner}"\n`, stderr: '' };
+      if (name === 'powershell.exe') {
+        return lockCode ? { code: lockCode, stdout: '', stderr: 'Access is denied.' } : { code: 0, stdout: expected, stderr: '' };
+      }
       if (name === 'icacls.exe' && args[1] === '/save') {
         writeFileSync(args[2]!, Buffer.from(`x\r\n${savedSddl}\r\n`, 'utf16le'));
         return { code: 0, stdout: '', stderr: '' };
@@ -163,6 +173,29 @@ describe('atomic owner-only key writes', () => {
     const { runner } = recordingRunner(0, sddl);
     await expect(
       writeSealedKey(file, generateSigningKeyPair().privateKeyPem, { mode: 'acl', account: 'a', platform: 'win32', runner }),
+    ).rejects.toThrow(/owner-only/i);
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it('accepts the SDDL alias Windows uses for the built-in Administrator owner (CI runner user, RID 500)', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'judge-ed25519.sealed');
+    const admin = 'S-1-5-21-1-2-3-500';
+    const { runner } = recordingRunner(0, 'D:PAI(A;;FA;;;LA)', admin, 'D:P(A;;FA;;;LA)');
+    const pem = generateSigningKeyPair().privateKeyPem;
+    await writeSealedKey(file, pem, { mode: 'acl', account: 'a', platform: 'win32', runner });
+    expect(await readSealedKey(file, { mode: 'acl', account: 'a', platform: 'win32', runner })).toBe(pem);
+  });
+
+  it.each([
+    ['an alias that is not the owner token', 'D:PAI(A;;FA;;;LA)', `D:P(A;;FA;;;${OWNER})`],
+    ['a group alias', 'D:PAI(A;;FA;;;BA)', `D:P(A;;FA;;;${OWNER})`],
+    ['no expected token from PowerShell', `D:PAI(A;;FA;;;${OWNER})`, ''],
+  ])('fails closed on %s', async (_n, saved, expected) => {
+    const dir = makeTempDir();
+    const { runner } = recordingRunner(0, saved, OWNER, expected);
+    await expect(
+      writeSealedKey(join(dir, 'k.sealed'), generateSigningKeyPair().privateKeyPem, { mode: 'acl', account: 'a', platform: 'win32', runner }),
     ).rejects.toThrow(/owner-only/i);
     expect(readdirSync(dir)).toEqual([]);
   });

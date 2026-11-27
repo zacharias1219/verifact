@@ -218,6 +218,9 @@ try {
   $sec.SetAccessRuleProtection($true, $false)
   $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
   [System.IO.File]::SetAccessControl($path, $sec)
+  # Expected owner-only DACL as Windows renders it (well-known accounts use aliases, e.g. LA for RID 500).
+  $expected = New-Object System.Security.AccessControl.RawSecurityDescriptor("D:P(A;;FA;;;" + $sid.Value + ")")
+  [Console]::Out.Write($expected.GetSddlForm([System.Security.AccessControl.AccessControlSections]::Access))
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
 `;
 
@@ -232,9 +235,11 @@ async function restrictToOwner(file: string, opts: SealOptions): Promise<void> {
   if (who.code !== 0 || !sid) throw new VfError('could not resolve the current user SID to restrict key file access');
   const r = await runPowerShell(opts.runner, OWNER_DACL_SCRIPT, `${Buffer.from(file, 'utf8').toString('base64')}\n${sid}\n`);
   if (r.code !== 0) throw new VfError(`could not restrict key file ACL: ${firstLine(r.stderr || r.stdout)}`);
+  // The owner's ACE token exactly as .NET renders it for this SID: the SID itself or a well-known alias.
+  const ownerToken = /^D:P\(A;;FA;;;(S-1-[0-9-]+|[A-Z]{2})\)$/.exec(r.stdout.trim())?.[1];
   const sddl = await readDacl(file, opts.runner);
-  const m = /^D:([A-Z]*)\(A;;FA;;;(S-1-[0-9-]+)\)$/.exec(sddl);
-  if (!m || !m[1]!.includes('P') || m[2] !== sid) {
+  const m = /^D:([A-Z]*)\(A;;FA;;;(S-1-[0-9-]+|[A-Z]{2})\)$/.exec(sddl);
+  if (!ownerToken || !m || !m[1]!.includes('P') || m[2] !== ownerToken) {
     throw new VfError(`key file DACL is not owner-only after lockdown: ${sddl || '(unreadable)'}`);
   }
 }
