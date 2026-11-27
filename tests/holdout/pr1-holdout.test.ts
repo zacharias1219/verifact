@@ -119,9 +119,16 @@ describe('holdout: judge store escape paths', () => {
       expectRejected(repo, `${repo}\\\\.vf`);
     });
 
-    it('rejects drive-rooted VERIFACT_HOME without a drive letter (\\path)', () => {
+    it('drive-rooted VERIFACT_HOME without a drive letter (\\path) never resolves inside the repo', () => {
       const repo = makeGitRepo();
-      expectRejected(repo, `${repo.slice(2)}\\.vf`);
+      // `\path` binds to the drive of process.cwd(): rejected when that is the repo drive, a different place otherwise.
+      let root: string | undefined;
+      try {
+        root = resolveHostStore(repo, hostCtx({ VERIFACT_HOME: `${repo.slice(2)}\\.vf` })).root;
+      } catch (e) {
+        expect(e).toBeInstanceOf(VfError);
+      }
+      if (root !== undefined) expect(root.toLowerCase().startsWith(`${repo.toLowerCase()}\\`)).toBe(false);
     });
 
     it('rejects drive-relative VERIFACT_HOME (C:path)', () => {
@@ -146,12 +153,19 @@ describe('holdout: judge store escape paths', () => {
         writeFileSync(join(repo, name), 'MZ not a real program');
       }
       const prev = process.cwd();
+      // Windows default: CreateProcess / libuv search the current directory before PATH unless this is set.
+      const prevNoCwd = process.env.NoDefaultCurrentDirectoryInExePath;
+      delete process.env.NoDefaultCurrentDirectoryInExePath;
       process.chdir(repo);
       try {
         const s = ctxFor(repo, aclEnv());
-        expect(await main(['init'], s.ctx)).toBe(0);
+        expect(await main(['init'], s.ctx), s.text()).toBe(0);
+        const d = ctxFor(repo, {}, { platform: 'win32' });
+        await main(['doctor'], d.ctx);
+        expect(d.text()).toMatch(/PASS\s+git\s+git version/);
       } finally {
         process.chdir(prev);
+        if (prevNoCwd !== undefined) process.env.NoDefaultCurrentDirectoryInExePath = prevNoCwd;
       }
       expect(existsSync(marker)).toBe(false);
     });
@@ -563,11 +577,6 @@ describe('holdout: strike 1 regression and hardening re-audit', () => {
       const s = ctxFor(repo, { VERIFACT_HOME: makeTempDir('vf-qa-home-') }, { runner: spy });
       expect(await main(['init'], s.ctx), s.text()).toBe(0);
       const store = resolveHostStore(repo, s.ctx);
-      const sealed = join(store.dirs.keys, 'judge-ed25519.sealed');
-      const acl = execFileSync('C:\\Windows\\System32\\icacls.exe', [sealed], { encoding: 'utf8' });
-      const aces = acl.split(/\r?\n/).filter((l) => /:\(/.test(l));
-      expect(aces, acl).toHaveLength(1);
-      expect(acl).not.toMatch(/\(I\)/); // no inherited entries
       expect(readdirSync(store.dirs.keys).sort()).toEqual(['judge-ed25519.pub.pem', 'judge-ed25519.sealed']);
     } finally {
       process.env.PATH = prevPath;
@@ -577,6 +586,23 @@ describe('holdout: strike 1 regression and hardening re-audit', () => {
       const used = calls.filter((c) => c.toLowerCase().endsWith(bin));
       expect(used.length, bin).toBeGreaterThan(0);
       for (const c of used) expect(c.toLowerCase().startsWith(`${sys}\\system32\\`), c).toBe(true);
+    }
+  });
+
+  it.runIf(isWin)('the sealed key DACL is owner-only even when the store parent has no inheritable entries', async () => {
+    const icacls = 'C:\\Windows\\System32\\icacls.exe';
+    const sid = /"(S-1-[0-9-]+)"/.exec(execFileSync('C:\\Windows\\System32\\whoami.exe', ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8' }))![1]!;
+    const home = makeTempDir('vf-qa-noinh-');
+    execFileSync(icacls, [home, '/inheritance:r', '/grant:r', `*${sid}:F`]); // no (OI)(CI): children get the token default DACL
+    for (const mode of ['acl', 'dpapi']) {
+      const repo = makeGitRepo(`acl-${mode}`);
+      const s = ctxFor(repo, { VERIFACT_HOME: home, VERIFACT_KEY_MODE: mode });
+      expect(await main(['init'], s.ctx), s.text()).toBe(0);
+      const sealed = join(resolveHostStore(repo, s.ctx).dirs.keys, 'judge-ed25519.sealed');
+      const acl = execFileSync(icacls, [sealed], { encoding: 'utf8' });
+      const aces = acl.split(/\r?\n/).filter((l) => /:\(/.test(l));
+      expect(aces, `${mode}: ${acl}`).toHaveLength(1);
+      expect(acl).not.toMatch(/\(I\)/);
     }
   });
 });
