@@ -25,7 +25,7 @@ flowchart TD
     Builder -->|"6. Extracted Patch Diff -> Risk Screen"| Controller
     Controller -->|"7. Starting Commit + Patch + Deps + Host Checks + Hidden Tests"| Judge
     Judge -->|"8. Strict JSON Result + Exact Test Count"| Controller
-    Controller -->|"9. Sign & Emit"| Proof["<task-id>.record.json + .sig + .proof.html + .proof.md"]
+    Controller -->|"9. Sign & Emit"| Proof["records/<task-id>/ record.json + record.sig + proof.html + proof.md"]
 ```
 
 ## 2. Host Judge Directory & State Layout

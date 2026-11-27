@@ -43,7 +43,7 @@ Every slice follows strict TDD (write failing tests first, verify failure, imple
 - **Depends on:** PR #4
 - **Deliverables:**
   - Full 8-step `vf run "<task>"` controller loop integrating Claude Code CLI adapter (`src/agents/claude-code.ts`) and pluggable adapter interface for Codex, with hard 3-attempt, 10m Builder, 5m Judge, and `$2.50` cost circuit breakers.
-  - 1-page Proof Generator outputting `<task-id>.proof.md` and self-contained `<task-id>.proof.html` (diff summary, checked vs unchecked items, check isolation mode, risk tier, attempts, duration, cost, signature status).
+  - 1-page Proof Generator outputting `records/<task-id>/proof.md` and self-contained `records/<task-id>/proof.html` (both listed as signed artifacts in `record.json`) (diff summary, checked vs unchecked items, check isolation mode, risk tier, attempts, duration, cost, signature status).
   - `vf apply <task-id>`, `vf list`, `vf inspect <task-id>`, and Mistakes-to-Checks workflow (proposing candidate checks to `pending-checks/` after 2+ failures and flagging checks idle for 20+ runs).
   - End-to-end TDD tests of the full task lifecycle across Low, Normal, and High risk tasks.
 
