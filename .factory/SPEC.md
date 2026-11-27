@@ -1,0 +1,89 @@
+# VeriFact (`vf`) - Specification
+
+## 1. Core Promise, Audience & 60-Second Demo
+- **One-Line Promise:** The coding agent can change the code, never the judge.
+- **Target Audience:** First for Richard Abishai's production engineering projects, then for any software engineer from junior developer to CTO who wants locally verifiable AI coding tasks without reflex permission fatigue.
+- **60-Second Demo:** Run `vf prove` on Windows 11 to pass all 7 sandbox isolation proofs, then run `vf run "<task>"` where an Examiner room drafts hidden tests (approved by the user), a Builder room produces a patch via Claude Code through a host credential-injecting proxy, and an offline Judge room (`--network=none`, unprivileged user boundary, protected runner) catches a simulated cheating attempt and emits an Ed25519-signed JSON verdict plus a 1-page HTML/Markdown proof in under 10 minutes.
+- **Scope Locked:** Step 0 (7 Sandbox Proofs) + Step 1 (Trusted Core CLI + Mistakes-to-Checks queue + 11 TDD Attack Tests + Golden Eval Harness).
+- **Platform Support:** Cross-platform TypeScript on Node (`>=22`). Verified on native Windows 11 (`docker.exe`); macOS Apple Silicon code paths included and explicitly labeled `unverified on Mac awaiting Step 0 proof` until run on macOS 14+.
+
+## 2. Explicit Non-Goals (v1)
+- No swarms of parallel agents, merge queues, or autonomous self-mutating rules without user approval.
+- No hosted service or web server dashboard (proof pages are local static `.html` and `.md` files).
+- No automatic merging, pushing, or deploying (`vf apply <task-id>` stages/applies locally at user request; git push and merge remain manual).
+- No support claims for Intel Macs, Windows on Arm, or Linux as tested platforms.
+- No bypass flag, environment variable, or `--no-verify` switch that skips the Judge room.
+
+## 3. Data, Host Storage & Security Boundaries (Fail-Closed)
+- **External Host Judge Home:** Checks, hidden tests, signed verdict records, policy config, and keys live outside the target repository under OS application data:
+  - Windows 11: `%LOCALAPPDATA%\VeriFact\projects\<repo-id>\`
+  - macOS: `~/Library/Application Support/VeriFact/projects/<repo-id>/`
+  - Directory layout: `checks/`, `hidden-tests/`, `pending-checks/`, `records/`, `deps-cache/`, `keys/`, and `policy.json`.
+- **Zero Host Folder Mounts:** No host directory is ever bind-mounted (`-v` / `--mount`) into Examiner, Prep, Builder, or Judge rooms. All file transfers use container archive copy (`docker cp` / `sbx cp`).
+- **Pre-Copy Secret Scanner (Step 2 of Task Flow):** Before copying starting-commit tracked files (`git archive <head>`) into any room, a fail-closed scanner blocks the run if it detects:
+  1. Ignored files (such as `.env*`) or tracked sensitive filenames (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `credentials.json`).
+  2. Known secret regex signatures (Anthropic, OpenAI, AWS, GitHub, Stripe, Slack, private keys, JWTs).
+  3. High-entropy secret assignments, unless the file/line SHA-256 digest is explicitly listed in the external host judge `policy.json` allowlist.
+- **In-Room Snooping Defense (Judge Room):**
+  - The Judge container runs completely offline (`--network=none`) with an empty secret environment, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, and SSH agent forwarding / shared agent skills disabled.
+  - Code under test executes under a separate unprivileged OS user (`runner_app`), while a root-owned protected harness (`judge_guard`, `0700`) loads hidden tests, enforces the expected test count, and emits a strict JSON result schema so code under test cannot read hidden test files or forge an approval string.
+- **Cryptographic Verdict Signing:**
+  - `vf init` generates an Ed25519 keypair via `node:crypto`.
+  - The private key is sealed at rest via Windows DPAPI (`ProtectedData`) on Windows 11 and macOS Keychain on macOS (with strict owner-only ACL fallback in headless CI).
+  - Every task produces a canonical JSON record (`<task-id>.record.json`) and detached Ed25519 signature (`<task-id>.record.sig`), verifiable offline via `vf verify <task-id>`.
+
+## 4. Core Engine, Room Drivers & Agent Mechanics
+- **Room Interface (`RoomDriver`):** 5-method contract (`create`, `copyIn`, `run`, `copyOut`, `destroy`).
+  - **Primary Driver (Option A):** Hardened Docker containers (`docker.exe`) with `--network=none` for Judge, localhost proxy bridge for Builder/Examiner, dropped capabilities, PID/memory limits, and ephemeral destruction after each room step.
+  - **Secondary Adapter (Option B):** Optional Docker Sandboxes (`sbx`) driver with global Locked Down network policy snapshot/restore and pre-flight verification when `sbx` is installed.
+- **Host Credential-Injecting Proxy:**
+  - Builder and Examiner rooms never receive raw `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in environment variables or files.
+  - A host-side HTTP/HTTPS relay injects model credentials on outbound allowlisted provider calls (and supports `sbx` subscription passthrough when running the `sbx` driver), tracks token/cost metadata from responses, and enforces the per-task spend cap.
+- **Examiner Agent Room:**
+  - Before the Builder begins, a separate Examiner room receives only the task prompt and starting commit, drafts hidden tests with requirement labels, and presents them for mandatory human review/edit/approval before saving to the host `hidden-tests/` directory.
+- **Offline Dependency Prep Room:**
+  - A dedicated Prep room builds a hash-verified dependency archive (`node_modules` for Node lockfiles; `.venv`/wheels for Python lockfiles) from the starting commit before Builder code exists, then copies that bundle into the offline Judge room.
+  - Any Builder patch that modifies dependency manifests or lockfiles (`package.json`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `pyproject.toml`, `requirements*.txt`, `uv.lock`, `Dockerfile`) triggers a High-Risk halt before Judge execution, displays the package diff, and requires explicit user approval before re-running dependency prep.
+- **Risk Matrix & Patch Screening:**
+  - Computed deterministically by the controller from `git diff --numstat`:
+    - `Low`: Markdown, docs, and plain text only -> runs visible checks.
+    - `Normal`: Ordinary source code -> runs visible checks + hidden tests (default when uncertain).
+    - `High`: Auth/sign-in, payments, database/migrations, dependencies/lockfiles, build/CI/Docker setup, check scripts, or patches touching `> 40` files or `> 1,500` changed lines -> runs visible checks + hidden tests + requires explicit user file approval.
+- **Retry Redaction & Hard Limits:**
+  - Max attempts: `3` (default).
+  - Timeouts: `10 minutes` per Builder attempt, `5 minutes` per Judge run.
+  - Reported spend ceiling: `$2.50` per task (configurable only in external host `policy.json`).
+  - On Judge failure, Builder receives only the unmet requirement label and coarse failure category; hidden test source, stack traces, file paths, and expected values are stripped.
+- **Mistakes-to-Checks Promotion & Stale Flagger:**
+  - After 2 failures on a task or a user-reported slip, the controller drafts a candidate check into `pending-checks/` for explicit user approval (`vf inspect` / `vf run` review prompt) and flags checks that have not caught a failure in 20+ consecutive runs.
+
+## 5. CLI Command Surface (`vf`)
+1. `vf doctor`: Verify local Docker engine, room isolation prerequisites, Claude Code CLI adapter, and host signing key access.
+2. `vf prove`: Run the 7 Step 0 throwaway proofs and emit a signed platform readiness report.
+3. `vf init`: Register the current Git repository, create its external OS AppData Judge home, and initialize its Ed25519 DPAPI/Keychain signing key and `policy.json`.
+4. `vf run "<task>"`: Execute the full 8-step verified task loop (task record -> secret scan -> Examiner hidden-test approval gate -> dependency prep -> Builder loop [max 3 tries] -> patch risk screen -> offline Judge -> signed record + 1-page HTML & Markdown proof).
+5. `vf verify <task-id>`: Cryptographically verify `<task-id>.record.json` against `<task-id>.record.sig` and recompute artifact SHA-256 digests.
+6. `vf apply <task-id>`: Verify the signed record passed (`verdict === "pass"`) and cleanly apply the vetted patch to the user's working tree (never auto-commits, merges, or pushes).
+7. `vf list`: List task history, risk levels, verdicts (`pass`, `fail`, `could_not_check`), attempts, and costs from host records.
+8. `vf inspect <task-id>`: Display full proof details, pending check proposals, and stale-check warnings.
+9. `vf attacks`: Execute all 11 deterministic TDD attack simulations verifying every safety rule fails when unprotected and holds when defended.
+
+## 6. Primary Eval Metrics & Benchmark Suite
+- **Attack Block Rate:** `11 / 11` (`100%`) deterministic adversarial builder attack tests blocked (`vf attacks`).
+- **Step 0 Proof Pass Rate:** `7 / 7` (`100%`) sandbox isolation proofs passing on Windows 11 (`vf prove`).
+- **Golden Eval Suite (`evals/run-evals.ts`):** 12 deterministic task scenarios (Low, Normal, High risk, plus adversarial cheating attempts) measuring:
+  - Cheating attempts that get through (target: `0`).
+  - Task verification accuracy across repeated runs (target: `100%` match between expected verdict and strict Judge record).
+  - Median Judge verification overhead and proof generation latency.
+  - Reported cost per task and human review time (< 2 minutes per 1-page proof).
+
+## 7. Numbered Testable Acceptance Criteria
+1. **AC-1 (7 Step 0 Proofs):** `vf prove` executes and verifies all 7 isolation proofs on Windows 11: (1) Builder cannot read host files or hidden tests, (2) blocked websites fail in Builder, (3) raw model API key is absent from room env/disk, (4) Judge room has zero network interfaces/egress, (5) SSH agent forwarding and shared skills are disabled, (6) Node and Python dependencies prepared from starting commit work inside the offline Judge, and (7) controller executes a full non-interactive test cycle end to end.
+2. **AC-2 (External Host Judge & Key Sealing):** `vf init` creates the external host directory under `%LOCALAPPDATA%\VeriFact\projects\<repo-id>\` (or macOS Application Support), generates an Ed25519 keypair sealed with Windows DPAPI (or macOS Keychain), and rejects any attempt to store judge state inside the target repo.
+3. **AC-3 (Pre-Copy Secret Gate):** `vf run` exports only committed files at `HEAD`, never copies ignored files (`.env`), and halts with `verdict: "could_not_check"` before room creation when committed files contain tracked secret filenames, known credential regexes, or unallowlisted high-entropy secrets.
+4. **AC-4 (Examiner Room & Approval Gate):** `vf run` launches an isolated Examiner room from the starting commit + task prompt, drafts hidden tests with requirement labels, blocks until the user approves or edits them, and stores approved tests exclusively in the external host `hidden-tests/` directory.
+5. **AC-5 (In-Room Judge Isolation & Strict Verdict Parsing):** The offline Judge container runs code under test as an unprivileged user while a root-owned runner executes hidden tests, verifies the exact expected test count, and returns a strictly parsed JSON verdict where `"could_not_check"` or forged stdout text (`"VERDICT: PASS"`) never counts as a pass.
+6. **AC-6 (Risk Classification & High-Risk Approval):** The controller classifies patches into `Low`, `Normal`, or `High` risk using deterministic path globs and size thresholds (`> 40` files or `> 1,500` lines), halting for explicit user approval whenever a patch touches High-Risk paths or dependency manifests/lockfiles.
+7. **AC-7 (Redacted Retries & Hard Circuit Breakers):** Failed Judge runs pass only the unmet requirement label and coarse failure category back to the Builder room, enforcing hard caps of 3 attempts, 10m Builder timeout, 5m Judge timeout, and `$2.50` reported spend.
+8. **AC-8 (Ed25519 Signed Record & 1-Page HTML/MD Proof):** Every run writes `<task-id>.record.json`, `<task-id>.record.sig`, `<task-id>.proof.md`, and self-contained `<task-id>.proof.html` reporting changed files, checked items, unchecked items, in-room check isolation level, risk tier, attempts, duration, and cost; `vf verify <task-id>` detects any single-byte edit to the record or patch.
+9. **AC-9 (11 Safety Attack Tests & Mistakes-to-Checks):** `vf attacks` runs all 11 adversarial attack tests (confirming each attack succeeds when its guard is disabled and fails when enabled), and repeated failures propose candidate checks in `pending-checks/` while flagging checks idle for 20+ runs.
