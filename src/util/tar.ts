@@ -11,6 +11,7 @@ export interface TarEntry {
   mode: number;
   /** Owner uid recorded in the archive (applied by `docker cp -a`). */
   uid: number;
+  gid: number;
 }
 
 const BLOCK = 512;
@@ -85,7 +86,7 @@ export function unpackTar(buf: Buffer, dest: string): TarEntry[] {
     writeFileSync(target, e.data, { flag: 'wx' });
     if (process.platform !== 'win32' && (e.mode & 0o111) !== 0) chmodSync(target, 0o755);
   }
-  return entries.map(({ path, type, size, mode, uid }) => ({ path, type, size, mode, uid }));
+  return entries.map(({ path, type, size, mode, uid, gid }) => ({ path, type, size, mode, uid, gid }));
 }
 
 /** Parse and validate without touching the filesystem. */
@@ -133,7 +134,7 @@ export function parseTar(buf: Buffer): (TarEntry & { data: Buffer })[] {
       throw new VfError(`tar entries collide: ${path}`);
     }
     seen.set(key, kind);
-    entries.push({ path, type: kind, size: kind === 'dir' ? 0 : size, mode: parseNumber(h.subarray(100, 108)) & 0o777, uid: parseNumber(h.subarray(108, 116)), data });
+    entries.push({ path, type: kind, size: kind === 'dir' ? 0 : size, mode: parseNumber(h.subarray(100, 108)) & 0o777, uid: parseNumber(h.subarray(108, 116)), gid: parseNumber(h.subarray(116, 124)), data });
     if (entries.length > MAX_ENTRIES) throw new VfError('tar archive has too many entries');
   }
   if (!ended) throw new VfError('tar archive is truncated (no end-of-archive marker)');

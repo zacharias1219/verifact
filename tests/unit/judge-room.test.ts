@@ -173,9 +173,12 @@ describe('runJudge', () => {
     expect(at('verifact-harness')).toMatchObject({ uid: 0, mode: 0o711 });
     expect(at('verifact-checks/check.js')).toMatchObject({ uid: 0 });
     expect(entries.some((e) => e.path.startsWith('workspace/.verifact-checks') || e.path.startsWith('verifact-judge/hidden-tests'))).toBe(false);
-    expect(entries.filter((e) => e.path.startsWith('workspace')).every((e) => e.uid === RUNNER_USER.uid)).toBe(true);
-    // Defect N: the harness user cannot traverse /workspace, so code under test can only run in the worker.
-    expect(at('workspace')).toMatchObject({ type: 'dir', mode: 0o700, uid: RUNNER_USER.uid });
+    expect(entries.filter((e) => e.path.startsWith('workspace/')).every((e) => e.uid === RUNNER_USER.uid)).toBe(true);
+    // Defect N strike 2: root owns the two worker-writable roots, so runner_app cannot chmod them open.
+    for (const p of ['workspace', 'tmp']) expect(at(p)).toMatchObject({ type: 'dir', mode: 0o770, uid: 0, gid: RUNNER_USER.gid });
+    // The guard locks the room down before any code under test or hidden test runs.
+    const runs = f.calls.filter((c) => c.op === 'run' || c.op === 'spawn');
+    expect(runs[0]).toMatchObject({ user: '0:0', cmd: ['node', `${JUDGE_PATHS.judge}/judge_guard.js`, 'lockdown'] });
     // Each hidden test file arrives in its own harness-owned 0700 dir as a 0400 file.
     const harnessFiles = entries.filter((e) => e.path.startsWith('verifact-harness/') && e.type === 'file');
     expect(harnessFiles).toHaveLength(2);

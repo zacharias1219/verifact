@@ -37,6 +37,8 @@ export interface RoomRunOptions {
   workdir?: string;
   env?: Record<string, string>;
   input?: string;
+  /** Private temp dir for this process (`TMPDIR`): an absolute room path, set only by VeriFact itself. */
+  tmpdir?: string;
   /**
    * Keep the room on a run timeout (default: destroy it). Only for callers such as the Judge that
    * clean up the timed-out process themselves and must keep running further checks.

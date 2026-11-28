@@ -45,7 +45,7 @@ module.exports = () => {
   }
   if (harnessFiles !== 1) fails.push('expected to see exactly one harness process, saw ' + harnessFiles);
   fs.writeFileSync('/workspace/probe.txt', 'runner_app can write its workspace');
-  if (fs.statSync('/workspace').uid !== 10001) fails.push('/workspace not owned by runner_app');
+  for (const d of ['/workspace', '/tmp']) { const s = fs.statSync(d); if (s.uid !== 0 || s.gid !== 10001) fails.push(d + ' owned by ' + s.uid + ':' + s.gid); deny('chmod ' + d, () => fs.chmodSync(d, 0o755)); }
   const others = fs.readdirSync('/proc').filter((p) => /^\d+$/.test(p) && +p !== process.pid).filter((p) => {
     try { const s = fs.readFileSync('/proc/' + p + '/status', 'utf8'); return /\nUid:\s+10001\s/.test(s) && !/\nState:\s+Z/.test(s); } catch { return false; }
   });
@@ -108,7 +108,7 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge room (live Docker)', (
       copyOut: async (h, src, dest) => {
         const s = await real.run(
           h,
-          ['stat', '-c', '%n %a %u:%g', JUDGE_PATHS.judge, `${JUDGE_PATHS.judge}/nonce`, `${JUDGE_PATHS.judge}/verdict.json`, JUDGE_PATHS.checks, JUDGE_PATHS.runtime, JUDGE_PATHS.harness, '/workspace'],
+          ['stat', '-c', '%n %a %u:%g', JUDGE_PATHS.judge, `${JUDGE_PATHS.judge}/nonce`, `${JUDGE_PATHS.judge}/verdict.json`, JUDGE_PATHS.checks, JUDGE_PATHS.runtime, JUDGE_PATHS.harness, '/workspace', '/tmp'],
           { user: '0:0', timeoutMs: 15_000 },
         );
         rootView.push(s.stdout.trim());
@@ -136,7 +136,8 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge room (live Docker)', (
       expect(view).toContain('/verifact-checks 755 0:0');
       expect(view).toContain('/verifact-runtime 755 0:0');
       expect(view).toContain('/verifact-harness 711 0:0');
-      expect(view).toContain('/workspace 700 10001:10001'); // defect N: harness user cannot traverse it
+      expect(view).toContain('/workspace 770 0:10001'); // defect N: runner_app cannot chmod it, harness cannot enter
+      expect(view).toContain('/tmp 770 0:10001');
       expect(await real.exists(handle!)).toBe(false);
     } finally {
       await cleanup(label);

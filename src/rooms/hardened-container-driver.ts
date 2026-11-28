@@ -167,6 +167,10 @@ export class HardenedContainerDriver implements RoomDriver {
       args.push('-w', opts.workdir);
     }
     for (const [k, v] of Object.entries(env)) args.push('--env', `${k}=${v}`);
+    if (opts.tmpdir !== undefined) {
+      assertSafeRoomPath(opts.tmpdir);
+      args.push('--env', `TMPDIR=${opts.tmpdir}`);
+    }
     args.push(handle.id, ...cmd);
     const r = await this.runner('docker', args, { timeoutMs: opts.timeoutMs, ...(opts.input !== undefined ? { input: opts.input } : {}) });
     if (r.timedOut) {
@@ -181,7 +185,7 @@ export class HardenedContainerDriver implements RoomDriver {
    * Long-lived `docker exec -i` with live stdio, for host-brokered pipes between two room processes
    * (the Judge's hidden-test harness and its runner_app worker). The caller must clean up the process.
    */
-  spawnExec(handle: RoomHandle, cmd: string[], opts: { user: string; workdir?: string }): ChildLike {
+  spawnExec(handle: RoomHandle, cmd: string[], opts: { user: string; workdir?: string; tmpdir?: string }): ChildLike {
     assertLive(handle);
     if (cmd.length === 0) throw new VfError('room command is empty');
     if (!USER_RE.test(opts.user)) throw new VfError(`invalid room user "${opts.user}"`);
@@ -189,6 +193,10 @@ export class HardenedContainerDriver implements RoomDriver {
     if (opts.workdir !== undefined) {
       assertSafeRoomPath(opts.workdir);
       args.push('-w', opts.workdir);
+    }
+    if (opts.tmpdir !== undefined) {
+      assertSafeRoomPath(opts.tmpdir);
+      args.push('--env', `TMPDIR=${opts.tmpdir}`);
     }
     args.push(handle.id, ...cmd);
     return childLike(this.spawner('docker', args));

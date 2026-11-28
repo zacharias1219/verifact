@@ -63,22 +63,67 @@ process.stdin.on('end', () => process.exit(0));
 `;
 
 export const HARNESS_SOURCE = String.raw`'use strict';
-// Defence in depth (QA PR #4 defect N): capture everything the pass report depends on before the test
-// file loads, so nothing it pulls in can hook the writer, the serializer, exit, or the assertions.
+// Defence in depth (QA PR #4 defect N); the room's file permissions are the real control. Capture what the
+// pass report depends on before the test file loads. The report goes straight to fd 2 and the process ends
+// through reallyExit, so hooking process.stderr, fs, process.exit, or exit handlers cannot change it.
+const nodeModule = require('module'), nodeFs = require('fs'), nodePath = require('path'), nodeUrl = require('url');
 const toWorker = process.stdout.write.bind(process.stdout);
-const toHost = process.stderr.write.bind(process.stderr);
-const exitNow = process.exit.bind(process);
+const writeSync = nodeFs.writeSync, exitNow = process.reallyExit.bind(process), bufferFrom = Buffer.from.bind(Buffer);
+const realpath = nodeFs.realpathSync.native, fileURLToPath = nodeUrl.fileURLToPath;
+const toHost = (s) => {
+  const b = bufferFrom(s);
+  for (let off = 0; off < b.length; ) {
+    try { off += writeSync(2, b, off); } catch (e) { if (e.code !== 'EAGAIN') throw e; }
+  }
+};
 process.stdout.write = (c, ...r) => process.stderr.write(c, ...r);
 const assertLib = require('assert');
 const assertFns = Object.freeze(Object.fromEntries(Object.keys(assertLib).filter((k) => typeof assertLib[k] === 'function').map((k) => [k, assertLib[k]])));
 const AssertionErrorType = assertLib.AssertionError;
 ${CODEC}
-const file = process.argv[2];
-let token = null, buf = '', nextId = 1, closed = false, protocolError = false, assertions = 0, done = false;
+const file = realpath(process.argv[2]);
+const runtimeDir = nodePath.dirname(realpath(process.argv[1])) + nodePath.sep;
+let token = null, buf = '', nextId = 1, closed = false, protocolError = false, refused = false, assertions = 0, done = false;
+// Module guard: the hidden test may load only Node builtins, its own file, and the root-owned runtime, and may
+// not run strings as code (a worker reply could be one). Builtins that execute code are refused too.
+const CODE_RUNNERS = new Set(['child_process', 'cluster', 'inspector', 'module', 'repl', 'test', 'vm', 'wasi', 'worker_threads']);
+const runsCode = (name) => CODE_RUNNERS.has(String(name).replace(/^node:/, '').split('/')[0]);
+const refuse = () => {
+  refused = true;
+  const e = new Error('hidden tests may load only non-executing Node builtins; reach code under test through call/get/exec');
+  e.code = 'ERR_VF_CODE_REFUSED';
+  throw e;
+};
+const mayLoad = (url) => {
+  if (typeof url !== 'string') return false;
+  if (url.startsWith('node:')) return !runsCode(url);
+  if (!url.startsWith('file:')) return false;
+  try { const p = realpath(fileURLToPath(url)); return p === file || p.startsWith(runtimeDir); } catch { return false; }
+};
+const guarded = typeof nodeModule.registerHooks === 'function';
+if (guarded) {
+  nodeModule.registerHooks({
+    resolve(specifier, context, next) { const r = next(specifier, context); return mayLoad(r && r.url) ? r : refuse(); },
+    load(url, context, next) { return mayLoad(url) ? next(url, context) : refuse(); },
+  });
+  const pin = (o, k, value) => Object.defineProperty(o, k, { value, writable: false, configurable: false });
+  const getBuiltin = process.getBuiltinModule;
+  pin(process, 'getBuiltinModule', (name) => (runsCode(name) ? refuse() : getBuiltin.call(process, name)));
+  for (const k of ['dlopen', 'binding', '_linkedBinding']) pin(process, k, refuse);
+  pin(globalThis, 'eval', refuse);
+  for (const fn of [function () {}, async function () {}, function* () {}, async function* () {}]) {
+    const proto = Object.getPrototypeOf(fn);
+    const Blocked = function Function() { return refuse(); };
+    Blocked.prototype = proto; // keeps instanceof and error formatting working
+    pin(proto, 'constructor', Blocked);
+    if (proto === Function.prototype) pin(globalThis, 'Function', Blocked);
+  }
+}
 const pending = new Map();
 const finish = (o) => {
   if (done) return; done = true;
-  toHost('\nVF-HARNESS-RESULT ' + token + ' ' + _stringify(o) + '\n', () => exitNow(o.ok ? 0 : 1));
+  toHost('\nVF-HARNESS-RESULT ' + token + ' ' + _stringify(o) + '\n');
+  exitNow(o.ok ? 0 : 1);
 };
 const rpc = (m) => {
   if (closed) return Promise.reject(new Error('worker closed'));
@@ -105,13 +150,17 @@ const onReply = (line) => {
 };
 async function start() {
   try {
+    if (!guarded) return finish({ ok: false, category: 'no_module_guard', assertions });
     const test = require(file);
+    Object.defineProperty(nodeModule.prototype, '_compile', { value: refuse, writable: false, configurable: false });
     if (typeof test !== 'function') throw new TypeError('hidden test must export an async function');
     await test({ call, get, exec, assert });
+    if (refused) return finish({ ok: false, category: 'module_refused', assertions }); // also when the test swallowed it
     if (protocolError) return finish({ ok: false, category: 'protocol_error', assertions });
     if (assertions === 0) return finish({ ok: false, category: 'no_assertions', assertions });
     finish({ ok: true, assertions });
   } catch (e) {
+    if (refused) return finish({ ok: false, category: 'module_refused', assertions });
     finish({ ok: false, category: e && (e instanceof AssertionErrorType || e.code === 'ERR_ASSERTION') ? 'assertion_failed' : 'error', assertions });
   }
 }

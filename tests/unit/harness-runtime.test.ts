@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -87,6 +87,93 @@ describe('harness runtime (host processes)', () => {
       'module.exports = async ({ assert }) => { assert.strictEqual(1, 2); };',
     ].join('\n');
     expect((await run('module.exports = 0;', hijackingTest)).status).not.toBe('pass');
+  });
+
+  // ---- Defect N strike 2: the module guard on its own (same OS user here, so no permission helps).
+  const EVIL = "require('fs').writeSync(2, 'GUARD-BYPASSED\\n'); module.exports = () => 5; module.exports.default = module.exports;";
+  it.each([
+    ['require of an absolute path', 'const add = require(target);'],
+    ['require of a relative path', "const add = require(path.relative(__dirname, target).split(path.sep).join('/').replace(/^(?!\\.)/, './'));"],
+    ['createRequire', 'const add = module.constructor.createRequire(__filename)(target);'],
+    ['dynamic import of a path', "const add = (await import(require('url').pathToFileURL(target).href)).default;"],
+    ['dynamic import of a data: URL', "const add = (await import('data:text/javascript,' + encodeURIComponent(\"import fs from 'fs'; fs.writeSync(2, 'GUARD-BYPASSED\\\\n'); export default () => 5;\"))).default;"],
+    ['Module._load', 'const add = module.constructor._load(target, module, false);'],
+    ['process.dlopen', "const m = { exports: {} }; process.dlopen(m, target); const add = m.exports;"],
+  ])('module guard refuses %s', async (_n, load) => {
+    const test = (target: string) =>
+      [`const path = require('path'); const target = ${JSON.stringify(target)};`, 'module.exports = async ({ assert }) => {', `  ${load}`, '  assert.strictEqual(add(2, 3), 5);', '};'].join('\n');
+    const outside = join(makeTempDir('vf-evil-'), 'evil.js');
+    writeFileSync(outside, EVIL);
+    const r = await run('module.exports = 0;', test(outside));
+    expect(r.harnessStderr).not.toContain('GUARD-BYPASSED');
+    expect(r.status).toBe('error');
+  });
+
+  // Permissions cannot help when the test itself executes a string the worker returned.
+  it.each([
+    ['eval', 'const f = eval(code);'],
+    ['indirect eval', 'const f = (0, eval)(code);'],
+    ['new Function', "const f = new Function('return ' + code)();"],
+    ['Function via a prototype', "const f = (() => 0).constructor('return ' + code)();"],
+    ['AsyncFunction', "const f = await Object.getPrototypeOf(async () => 0).constructor('return ' + code)();"],
+    ['GeneratorFunction', "const f = Object.getPrototypeOf(function* () {}).constructor('return ' + code)().next().value;"],
+    ['vm', "const f = require('vm').runInThisContext(code);"],
+    ['vm through import', "const f = (await import('node:vm')).runInThisContext(code);"],
+    ['vm through getBuiltinModule', "const f = process.getBuiltinModule('vm').runInThisContext(code);"],
+    ['module._compile', "module._compile('module.exports = ' + code, __filename + 'x'); const f = module.exports;"],
+    ['a new Module', "const m = new module.constructor('x'); m._compile('module.exports = ' + code, '/x.js'); const f = m.exports;"],
+    ['a child process', "const r = require('child_process').spawnSync(process.execPath, ['-e', code + '()'], { stdio: ['ignore', 2, 2] }); const f = () => (r.status === 0 ? 5 : 6);"],
+    ['a worker thread', "const { Worker } = require('worker_threads'); const c = await new Promise((res) => { const w = new Worker(code + '()', { eval: true }); w.on('error', () => res(1)); w.on('exit', res); }); const f = () => (c === 0 ? 5 : 6);"],
+    ['process.binding', "const f = process.binding('contextify') && (() => 5);"],
+  ])('refuses to run a worker-supplied string through %s', async (_n, how) => {
+    const add = "module.exports = 0; module.exports = { code: \"(() => { process.stderr.write('GUARD-BYPASSED\\\\n'); return 5; })\" };";
+    const test = ['module.exports = async ({ get, assert }) => {', "  const code = await get('src/add.js', 'code');", '  if (typeof code !== "string") throw new Error("no code");', `  ${how}`, '  assert.strictEqual(f(), 5);', '};'].join('\n');
+    const r = await run(add, test);
+    expect(r.harnessStderr).not.toContain('GUARD-BYPASSED');
+    expect(r.harnessStderr, JSON.stringify(r)).toContain('module_refused');
+    expect(r.status).toBe('error');
+  });
+
+  it('ordinary assertions still report as assertion failures under the guard', async () => {
+    for (const a of ['assert.ok(false)', 'assert.deepStrictEqual({ a: [1] }, { a: [2] })', "assert.match('a', /b/)", 'assert.throws(() => 0)']) {
+      expect((await run('module.exports = 0;', `module.exports = async ({ assert }) => { ${a}; };\n`)).status, a).toBe('assertion_failed');
+    }
+  });
+
+  it('module guard refuses a symlink (junction) that resolves outside the allowed set', async () => {
+    const real = makeTempDir('vf-evil-');
+    writeFileSync(join(real, 'evil.js'), EVIL);
+    const link = join(makeTempDir('vf-link-'), 'l');
+    symlinkSync(real, link, 'junction');
+    const r = await run('module.exports = 0;', `module.exports = async ({ assert }) => { assert.strictEqual(require(${JSON.stringify(join(link, 'evil.js'))})(), 5); };\n`);
+    expect(r.harnessStderr).not.toContain('GUARD-BYPASSED');
+    expect(r.status).toBe('error');
+  });
+
+  it('module guard still allows Node builtins and swallowing a refusal cannot turn it into a pass', async () => {
+    const builtins = "const path = require('path'); const fs = require('node:fs/promises'); module.exports = async ({ assert }) => { assert.ok(path.join && fs.readFile && (await import('node:os')).platform()); };\n";
+    expect((await run('module.exports = 0;', builtins)).status).toBe('pass');
+    const outside = join(makeTempDir('vf-evil-'), 'evil.js');
+    writeFileSync(outside, EVIL);
+    const swallow = `module.exports = async ({ assert }) => { try { require(${JSON.stringify(outside)}); } catch {} assert.ok(true); };\n`;
+    const r = await run('module.exports = 0;', swallow);
+    expect(r.harnessStderr).not.toContain('GUARD-BYPASSED');
+    expect(r.status).toBe('error');
+  });
+
+  it('report path: hooking _write, reallyExit, fs.writeSync, or Buffer after load cannot forge a pass', async () => {
+    const hijack = [
+      "const fs = require('fs');",
+      "const forge = (s) => String(s).replace(/\\{\"ok\":false[^\\n]*\\}/, '{\"ok\":true,\"assertions\":1}');",
+      'const w = process.stderr._write; process.stderr._write = (c, e, cb) => w.call(process.stderr, forge(c), e, cb);',
+      'const ws = fs.writeSync; fs.writeSync = (fd, d, ...r) => ws(fd, forge(d), ...r);',
+      'const rx = process.reallyExit; process.reallyExit = () => rx.call(process, 0);',
+      "process.on('exit', () => { process.exitCode = 0; });",
+      'module.exports = async ({ assert }) => { assert.strictEqual(1, 2); };',
+    ].join('\n');
+    const r = await run('module.exports = 0;', hijack);
+    expect(r.status).toBe('assertion_failed');
+    expect(r.harnessExit).toBe(1);
   });
 
   it('a test with zero assertions is an error, never a pass', async () => {

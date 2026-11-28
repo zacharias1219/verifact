@@ -100,6 +100,7 @@ const CLAUDE_PROMPT = (taskFile: string, workspace: string) =>
     'call(modulePath, exportName|null, ...args) calls code under test (paths relative to the repo root) in a separate process;',
     'get(modulePath, exportName) reads an exported value; exec(argv, {input}) runs a command in the repo and returns {code, stdout, stderr};',
     'assert is node:assert. The test passes only if it completes and makes at least one assertion. Tests run offline.',
+    'Do not require or import repository files, packages, or code-running builtins (vm, child_process, worker_threads, module), and do not eval: those fail the test.',
   ].join('\n');
 
 /**

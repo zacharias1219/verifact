@@ -55,11 +55,41 @@ const find = (id) => {
   const h = M.hidden.find((x) => x.id === id); if (h) return { kind: 'hidden', t: h };
   return null;
 };
+/**
+ * Invariant (QA PR #4 defect N): no path is both writable by runner_app and reachable by the harness user.
+ * Root owns the two runner_app trees, so their 0770 mode cannot be changed by runner_app. Everything else
+ * loses world-write (/var/tmp, /dev/shm, /dev/mqueue, ...); anything that cannot be fixed fails closed.
+ */
+function lockdown() {
+  const RUN = 10001, SHARED = ['/workspace', '/tmp'];
+  for (const p of SHARED) {
+    const st = fs.lstatSync(p);
+    if (!st.isDirectory() || st.uid !== 0 || st.gid !== RUN || (st.mode & 0o7777) !== 0o770) die('unsafe ' + p);
+  }
+  const walk = (p) => {
+    if (p === '/proc' || p === '/sys' || SHARED.includes(p)) return;
+    let st = fs.lstatSync(p);
+    if (st.isSymbolicLink() || st.isCharacterDevice() || st.isBlockDevice()) return;
+    if (st.mode & 0o002) {
+      fs.chmodSync(p, st.mode & 0o7777 & ~0o002);
+      st = fs.lstatSync(p);
+    }
+    if (st.mode & 0o002 || st.uid === RUN || (st.gid === RUN && st.mode & 0o020)) die('worker-writable path outside its trees: ' + p);
+    if (!st.isDirectory()) return;
+    let names;
+    try { names = fs.readdirSync(p); } catch (e) { if (st.mode & 0o001) throw e; return; }
+    for (const n of names) walk(p === '/' ? '/' + n : p + '/' + n);
+  };
+  walk('/');
+}
 if (cmd === 'record') {
   const [id, code, to] = a; const f = find(id); if (!f) die('unknown check');
   if (read().some((r) => r.id === id)) die('already recorded');
   if (!/^(null|\d{1,3})$/.test(code || '') || !/^[01]$/.test(to || '')) die('bad result');
   fs.appendFileSync(J, JSON.stringify({ id, kind: f.kind, requirementLabel: f.t.requirementLabel, exitCode: code === 'null' ? null : Number(code), timedOut: to === '1' }) + '\n', { mode: 0o600 });
+} else if (cmd === 'lockdown') {
+  // Host unit tests point VF_JUDGE_BASE at a temp dir; in the room nothing can set it for this root exec.
+  if (!process.env.VF_JUDGE_BASE) lockdown();
 } else if (cmd === 'finalize') {
   const order = [...M.visible.map((x) => x.id), ...M.hidden.map((x) => x.id)];
   const rs = read().sort((x, y) => order.indexOf(x.id) - order.indexOf(y.id));
@@ -89,7 +119,7 @@ export interface VisibleCheck {
 
 export interface JudgeDriver extends RoomDriver {
   copyInTar(handle: RoomHandle, tar: Buffer, roomDest: string): Promise<void>;
-  spawnExec(handle: RoomHandle, cmd: string[], opts: { user: string; workdir?: string }): ChildLike;
+  spawnExec(handle: RoomHandle, cmd: string[], opts: { user: string; workdir?: string; tmpdir?: string }): ChildLike;
 }
 
 export interface JudgeOutcome extends ParsedVerdict {
@@ -170,9 +200,11 @@ export async function runJudge(o: {
       assertSafeHostSource(o.checksDir);
       walkInto(items, o.checksDir, 'verifact-checks', 0, 0);
     }
-    // 0700 (QA PR #4 defect N): the harness user cannot even traverse /workspace, so code under test can
-    // only ever run inside the runner_app worker, never in the process holding the hidden test.
-    items.push({ path: 'workspace', type: 'dir', mode: 0o700, uid: RUNNER_USER.uid, gid: RUNNER_USER.gid });
+    // QA PR #4 defect N: root owns both runner_app trees and runner_app gets access through its group, so it
+    // cannot chmod, rename, or replace them, and the harness user cannot traverse them. /tmp is therefore
+    // the worker's private temp dir; each hidden test gets its own inside its private harness dir.
+    items.push({ path: 'tmp', type: 'dir', mode: 0o770, uid: 0, gid: RUNNER_USER.gid });
+    items.push({ path: 'workspace', type: 'dir', mode: 0o770, uid: 0, gid: RUNNER_USER.gid });
     walkInto(items, ws, 'workspace', RUNNER_USER.uid, RUNNER_USER.gid);
 
     // 3. Fresh offline room; prepared deps go to root-owned trees outside /workspace.
@@ -193,6 +225,9 @@ export async function runJudge(o: {
     const record = (id: string, exitCode: number | null, timedOut: boolean) =>
       guard(['record', id, timedOut || exitCode === null ? 'null' : String(exitCode), timedOut ? '1' : '0']);
 
+    // Before any check or hidden test runs: root removes every other shared writable path, or fails closed.
+    await guard(['lockdown']);
+
     // 4. Visible checks (exit code) as runner_app.
     let stopped = false;
     for (const c of o.visibleChecks) {
@@ -201,7 +236,7 @@ export async function runJudge(o: {
         stopped = true; // skipped checks leave the executed count short: never a pass
         break;
       }
-      const r = await o.driver.run(h, c.command, { user: RUNNER, workdir: '/workspace', timeoutMs: Math.min(testTimeout, remaining), keepOnTimeout: true });
+      const r = await o.driver.run(h, c.command, { user: RUNNER, workdir: '/workspace', tmpdir: '/tmp', timeoutMs: Math.min(testTimeout, remaining), keepOnTimeout: true });
       logs.push({ id: c.id, exitCode: r.exitCode, timedOut: r.timedOut, stdout: r.stdout.slice(-4000), stderr: r.stderr.slice(-4000) });
       await killAll(RUNNER);
       await record(c.id, r.exitCode, r.timedOut);
@@ -217,12 +252,13 @@ export async function runJudge(o: {
         h,
         buildTar([
           { path: dir.slice(1), type: 'dir', mode: 0o700, uid: HARNESS_USER.uid, gid: HARNESS_USER.gid },
+          { path: `${dir.slice(1)}/tmp`, type: 'dir', mode: 0o700, uid: HARNESS_USER.uid, gid: HARNESS_USER.gid },
           { path: file.slice(1), type: 'file', mode: 0o400, uid: HARNESS_USER.uid, gid: HARNESS_USER.gid, data: o.suite!.files.get(t.filename)! },
         ]),
         '/',
       );
-      const worker = o.driver.spawnExec(h, ['node', `${JUDGE_PATHS.runtime}/worker.js`], { user: RUNNER, workdir: '/workspace' });
-      const harness = o.driver.spawnExec(h, ['node', `${JUDGE_PATHS.runtime}/harness.js`, file], { user: HARNESS, workdir: dir });
+      const worker = o.driver.spawnExec(h, ['node', `${JUDGE_PATHS.runtime}/worker.js`], { user: RUNNER, workdir: '/workspace', tmpdir: '/tmp' });
+      const harness = o.driver.spawnExec(h, ['node', `${JUDGE_PATHS.runtime}/harness.js`, file], { user: HARNESS, workdir: dir, tmpdir: `${dir}/tmp` });
       const out = await pairHarness({ harness, worker, token: randomBytes(32).toString('hex'), timeoutMs: Math.min(testTimeout, remaining) });
       logs.push({ id: t.id, exitCode: out.harnessExit, timedOut: out.status === 'timeout', stdout: '', stderr: `${out.harnessStderr}\n--- worker ---\n${out.workerStderr}`.slice(-4000) });
       await killAll(RUNNER);
