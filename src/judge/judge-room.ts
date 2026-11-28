@@ -170,7 +170,9 @@ export async function runJudge(o: {
       assertSafeHostSource(o.checksDir);
       walkInto(items, o.checksDir, 'verifact-checks', 0, 0);
     }
-    items.push({ path: 'workspace', type: 'dir', mode: 0o755, uid: RUNNER_USER.uid, gid: RUNNER_USER.gid });
+    // 0700 (QA PR #4 defect N): the harness user cannot even traverse /workspace, so code under test can
+    // only ever run inside the runner_app worker, never in the process holding the hidden test.
+    items.push({ path: 'workspace', type: 'dir', mode: 0o700, uid: RUNNER_USER.uid, gid: RUNNER_USER.gid });
     walkInto(items, ws, 'workspace', RUNNER_USER.uid, RUNNER_USER.gid);
 
     // 3. Fresh offline room; prepared deps go to root-owned trees outside /workspace.

@@ -70,6 +70,13 @@ export function parseVerdict(input: { verdictJson: string | null; nonce: string;
   if (results.length === 0) return cnc('no checks ran');
 
   const failed = results.filter((r) => r.timedOut || r.exitCode !== 0);
+  // QA PR #4 defect M: visible checks pass on an exit code the code under test can forge. They may fail a
+  // run, but a pass needs at least one hidden test vouched for by the harness's token-bound report.
+  if (hidden === 0) {
+    return failed.length > 0
+      ? { verdict: 'fail', reason: `${failed.length} of ${results.length} visible checks failed`, results }
+      : cnc('no hidden tests ran: visible exit codes alone cannot vouch for a pass');
+  }
   return failed.length === 0
     ? { verdict: 'pass', reason: `all ${results.length} checks passed`, results }
     : { verdict: 'fail', reason: `${failed.length} of ${results.length} checks failed`, results };

@@ -174,6 +174,8 @@ describe('runJudge', () => {
     expect(at('verifact-checks/check.js')).toMatchObject({ uid: 0 });
     expect(entries.some((e) => e.path.startsWith('workspace/.verifact-checks') || e.path.startsWith('verifact-judge/hidden-tests'))).toBe(false);
     expect(entries.filter((e) => e.path.startsWith('workspace')).every((e) => e.uid === RUNNER_USER.uid)).toBe(true);
+    // Defect N: the harness user cannot traverse /workspace, so code under test can only run in the worker.
+    expect(at('workspace')).toMatchObject({ type: 'dir', mode: 0o700, uid: RUNNER_USER.uid });
     // Each hidden test file arrives in its own harness-owned 0700 dir as a 0400 file.
     const harnessFiles = entries.filter((e) => e.path.startsWith('verifact-harness/') && e.type === 'file');
     expect(harnessFiles).toHaveLength(2);

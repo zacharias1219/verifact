@@ -21,8 +21,9 @@ const dec = (_k, x) => {
   if (x.__vf === 'u') return undefined; if (x.__vf === 'b') return BigInt(x.v); if (x.__vf === 'n') return Number(x.v);
   if (x.__vf === 'f') return '[function]'; return x;
 };
-const pack = (m) => JSON.stringify(m, enc) + '\n';
-const unpack = (s) => JSON.parse(s, dec);
+const _stringify = JSON.stringify, _parse = JSON.parse;
+const pack = (m) => _stringify(m, enc) + '\n';
+const unpack = (s) => _parse(s, dec);
 `;
 
 export const WORKER_SOURCE = String.raw`'use strict';
@@ -62,17 +63,22 @@ process.stdin.on('end', () => process.exit(0));
 `;
 
 export const HARNESS_SOURCE = String.raw`'use strict';
+// Defence in depth (QA PR #4 defect N): capture everything the pass report depends on before the test
+// file loads, so nothing it pulls in can hook the writer, the serializer, exit, or the assertions.
 const toWorker = process.stdout.write.bind(process.stdout);
 const toHost = process.stderr.write.bind(process.stderr);
+const exitNow = process.exit.bind(process);
 process.stdout.write = (c, ...r) => process.stderr.write(c, ...r);
 const assertLib = require('assert');
+const assertFns = Object.freeze(Object.fromEntries(Object.keys(assertLib).filter((k) => typeof assertLib[k] === 'function').map((k) => [k, assertLib[k]])));
+const AssertionErrorType = assertLib.AssertionError;
 ${CODEC}
 const file = process.argv[2];
 let token = null, buf = '', nextId = 1, closed = false, protocolError = false, assertions = 0, done = false;
 const pending = new Map();
 const finish = (o) => {
   if (done) return; done = true;
-  toHost('\nVF-HARNESS-RESULT ' + token + ' ' + JSON.stringify(o) + '\n', () => process.exit(o.ok ? 0 : 1));
+  toHost('\nVF-HARNESS-RESULT ' + token + ' ' + _stringify(o) + '\n', () => exitNow(o.ok ? 0 : 1));
 };
 const rpc = (m) => {
   if (closed) return Promise.reject(new Error('worker closed'));
@@ -84,8 +90,9 @@ const get = (module, exportName) => rpc({ op: 'get', module, export: exportName 
 const exec = (cmd, opts) => rpc({ op: 'exec', cmd, input: (opts && opts.input) || '', timeoutMs: (opts && opts.timeoutMs) || 60000 });
 const counted = (v) => { assertions++; return v; };
 const assert = new Proxy({}, { get: (_t, k) => {
-  const f = assertLib[k];
-  if (typeof f !== 'function') return f;
+  if (k === 'AssertionError') return AssertionErrorType;
+  const f = assertFns[k];
+  if (typeof f !== 'function') return undefined;
   return (...a) => { const r = f.apply(assertLib, a); return r && typeof r.then === 'function' ? r.then(counted) : counted(r); };
 } });
 const onReply = (line) => {
@@ -105,7 +112,7 @@ async function start() {
     if (assertions === 0) return finish({ ok: false, category: 'no_assertions', assertions });
     finish({ ok: true, assertions });
   } catch (e) {
-    finish({ ok: false, category: e && (e instanceof assertLib.AssertionError || e.code === 'ERR_ASSERTION') ? 'assertion_failed' : 'error', assertions });
+    finish({ ok: false, category: e && (e instanceof AssertionErrorType || e.code === 'ERR_ASSERTION') ? 'assertion_failed' : 'error', assertions });
   }
 }
 process.stdin.setEncoding('utf8');

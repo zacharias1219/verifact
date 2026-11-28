@@ -64,6 +64,34 @@ describe('parseVerdict', () => {
     expect(parse(verdict(all), { error: 'patch did not apply' }).verdict).toBe('could_not_check');
   });
 
+  it('Defect M: is could_not_check with zero hidden tests, even if every visible check exited 0', () => {
+    const visibleOnly = JSON.stringify({
+      schema: VERDICT_SCHEMA,
+      nonce: NONCE,
+      expectedVisibleCount: 1,
+      executedVisibleCount: 1,
+      expectedHiddenCount: 0,
+      executedHiddenCount: 0,
+      results: [r('v1', 'visible')],
+    });
+    const p = parseVerdict({ verdictJson: visibleOnly, nonce: NONCE, expectedVisible: 1, expectedHidden: 0 });
+    expect(p.verdict).toBe('could_not_check');
+    expect(p.reason).toMatch(/hidden/i);
+  });
+
+  it('Defect M: a visible-only run can still report a real visible failure as fail', () => {
+    const visibleFail = JSON.stringify({
+      schema: VERDICT_SCHEMA,
+      nonce: NONCE,
+      expectedVisibleCount: 1,
+      executedVisibleCount: 1,
+      expectedHiddenCount: 0,
+      executedHiddenCount: 0,
+      results: [r('v1', 'visible', 1)],
+    });
+    expect(parseVerdict({ verdictJson: visibleFail, nonce: NONCE, expectedVisible: 1, expectedHidden: 0 }).verdict).toBe('fail');
+  });
+
   it('is could_not_check when there are zero checks in total', () => {
     expect(parseVerdict({ verdictJson: verdict([], { expectedVisibleCount: 0, expectedHiddenCount: 0 }), nonce: NONCE, expectedVisible: 0, expectedHidden: 0 }).verdict).toBe('could_not_check');
   });

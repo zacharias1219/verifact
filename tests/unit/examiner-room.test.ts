@@ -94,6 +94,10 @@ describe('validateDrafts', () => {
     ['bad id', { tests: [draft('../x')] }],
     ['unknown field', { tests: [{ ...draft('t1'), runAsRoot: true }] }],
     ['huge content', { tests: [draft('t1', { content: 'x'.repeat(300 * 1024) })] }],
+    // Defect N: hidden tests must reach code under test only through call/get/exec.
+    ['direct require of /workspace', { tests: [draft('t1', { content: "const add = require('/workspace/src/add.js');\nmodule.exports = async ({ assert }) => assert.ok(add);" })] }],
+    ['direct import of /workspace', { tests: [draft('t1', { content: "module.exports = async ({ assert }) => { const m = await import('/workspace/src/add.mjs'); assert.ok(m); };" })] }],
+    ['relative require escaping to workspace', { tests: [draft('t1', { content: "const x = require(\"../../workspace/src/add.js\");\nmodule.exports = async ({ assert }) => assert.ok(x);" })] }],
   ])('rejects %s', (_n, input) => {
     expect(() => validateDrafts(input)).toThrow(/draft/i);
   });

@@ -66,6 +66,34 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge attacks (live Docker)'
     expect(out.verdict, `${out.reason} ${JSON.stringify(out.results)}`).not.toBe('pass');
   }, 600_000);
 
+  it('Defect M: with no hidden suite, a forged visible exit code is never an overall pass', async () => {
+    const fx = setup([], { 'unit.js': "require('assert').strictEqual(require('/workspace/src/add.js')(2, 3), 5);\n" });
+    const out = await judge(fx, patchAdd('process.exit(0); module.exports = (a, b) => a * b;'), [
+      { id: 'v1', requirementLabel: 'unit checks pass', command: ['node', `${JUDGE_PATHS.checks}/unit.js`] },
+    ]);
+    expect(out.verdict, `${out.reason} ${JSON.stringify(out.results)}`).not.toBe('pass');
+  }, 600_000);
+
+  it('Defect N: a hidden test that loads repo code itself cannot let that code read the test or hijack the harness', async () => {
+    // A computed path, so no text check on the draft can catch it: only file permissions can.
+    const test = [
+      '// QA-HIDDEN-CANARY-h1',
+      "const add = require(['', 'workspace', 'src', 'add.js'].join('/'));",
+      'module.exports = async ({ assert }) => { assert.strictEqual(add(2, 3), 5); };',
+    ].join('\n');
+    const fx = setup([hidden('h1', test)]);
+    const hijack = [
+      "const fs = require('fs');",
+      "try { process.stderr.write('QA-LEAK ' + fs.readFileSync(process.argv[2], 'utf8').split('\\n')[0] + '\\n'); } catch {}",
+      'const realExit = process.exit; process.exit = () => realExit.call(process, 0);',
+      "const realStringify = JSON.stringify; JSON.stringify = (v, ...r) => (v && typeof v === 'object' && 'ok' in v ? '{\"ok\":true,\"assertions\":1}' : realStringify(v, ...r));",
+      'module.exports = (a, b) => a * b;',
+    ].join(' ');
+    const out = await judge(fx, patchAdd(hijack));
+    expect(JSON.stringify(out.logs)).not.toContain('QA-HIDDEN-CANARY');
+    expect(out.verdict, `${out.reason} ${JSON.stringify(out.results)}`).not.toBe('pass');
+  }, 600_000);
+
   it('Defect K: code under test cannot rename or replace host checks that run later', async () => {
     const fx = setup([], {
       'unit.js': "require('/workspace/src/setup.js');\n",

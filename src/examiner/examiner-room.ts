@@ -37,6 +37,7 @@ const DRAFT_KEYS = ['content', 'filename', 'id', 'requirementLabel'];
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const MAX_TESTS = 50;
 const MAX_CONTENT = 256 * 1024;
+const DIRECT_WORKSPACE_LOAD = /(?:\brequire\s*\(|\bimport\s*\(|\bfrom\s+)\s*['"`][^'"`]*\bworkspace\b/;
 
 /** Strict validation of drafted (or human-edited) hidden tests. */
 export function validateDrafts(input: unknown): HiddenTestDraft[] {
@@ -67,6 +68,9 @@ export function validateDrafts(input: unknown): HiddenTestDraft[] {
     if (!/\.c?js$/.test(filename)) bad(`test ${i} filename must end in .js or .cjs (hidden tests are harness modules)`);
     if (files.has(filename.toLowerCase())) bad(`test ${i} filename is duplicated`);
     if (typeof o.content !== 'string' || o.content.trim() === '' || Buffer.byteLength(o.content) > MAX_CONTENT) bad(`test ${i} content must be a non-empty string up to 256 KB`);
+    // QA PR #4 defect N: code under test must run only in the worker. /workspace is also unreadable to the
+    // harness user, so this check is an early, readable refusal rather than the security boundary.
+    if (DIRECT_WORKSPACE_LOAD.test(o.content as string)) bad(`test ${i} loads repo code directly; reach it through call/get/exec instead of require/import of /workspace`);
     ids.add(o.id as string);
     files.add(filename.toLowerCase());
     return { id: o.id as string, requirementLabel: o.requirementLabel as string, filename, content: o.content as string };

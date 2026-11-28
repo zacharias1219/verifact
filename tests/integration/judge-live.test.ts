@@ -136,7 +136,7 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge room (live Docker)', (
       expect(view).toContain('/verifact-checks 755 0:0');
       expect(view).toContain('/verifact-runtime 755 0:0');
       expect(view).toContain('/verifact-harness 711 0:0');
-      expect(view).toContain('/workspace 755 10001:10001');
+      expect(view).toContain('/workspace 700 10001:10001'); // defect N: harness user cannot traverse it
       expect(await real.exists(handle!)).toBe(false);
     } finally {
       await cleanup(label);

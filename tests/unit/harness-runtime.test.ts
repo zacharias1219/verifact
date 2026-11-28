@@ -77,6 +77,16 @@ describe('harness runtime (host processes)', () => {
     expect((await run(smuggle, test)).status).toBe('assertion_failed');
   });
 
+  it('Defect N (defence in depth): code that hooks JSON.stringify and process.exit inside the harness cannot report a pass', async () => {
+    const hijackingTest = [
+      "const realExit = process.exit; process.exit = () => realExit.call(process, 0);",
+      "JSON.stringify = () => '{\"ok\":true,\"assertions\":1}';",
+      "process.stderr.write = () => true;",
+      'module.exports = async ({ assert }) => { assert.strictEqual(1, 2); };',
+    ].join('\n');
+    expect((await run('module.exports = 0;', hijackingTest)).status).not.toBe('pass');
+  });
+
   it('a test with zero assertions is an error, never a pass', async () => {
     expect((await run('module.exports = (a, b) => a + b;', "module.exports = async ({ call }) => { await call('src/add.js', null, 1, 1); };\n")).status).toBe('error');
   });
@@ -87,7 +97,7 @@ describe('harness runtime (host processes)', () => {
 
   it('times out a test that never settles', async () => {
     const r = await run('module.exports = () => new Promise(() => {});', ADD_TEST, { timeoutMs: 1500 });
-    expect(r.status).toBe('timeout');
+    expect(r.status, JSON.stringify(r)).toBe('timeout');
   });
 
   it('console output from code under test does not break the protocol', async () => {
