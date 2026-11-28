@@ -99,9 +99,9 @@ export class SbxDriver implements RoomDriver {
 
   async destroy(handle: RoomHandle): Promise<void> {
     if (handle.destroyed) return;
-    handle.destroyed = true;
     const r = await this.runner('sbx', ['rm', '--force', handle.id], { timeoutMs: this.timeoutMs });
     if (r.code !== 0 && !/not found|no such/i.test(r.stderr)) throw new VfError(`sbx rm failed: ${r.stderr.trim()}`);
+    handle.destroyed = true; // only after removal succeeded, so a failure can be retried
   }
 
   /**

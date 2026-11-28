@@ -21,21 +21,43 @@ const RELAY_IMAGE = 'node:22-alpine';
 const relayScript = (proxyPort: number) =>
   `const n=require('net');n.createServer(c=>{const u=n.connect(${proxyPort},'host.docker.internal');c.pipe(u).pipe(c);c.on('error',()=>u.destroy());u.on('error',()=>c.destroy())}).listen(${EGRESS_PORT})`;
 
-const FORBIDDEN_FLAGS = [
-  /^(-v|--volume|--mount|--volumes-from|--device|--privileged|--cap-add|-p|--publish|-P|--publish-all)(=|$)/,
-  /^--(network|net|pid|ipc|uts|userns|cgroupns)=host$/,
-  /^--security-opt=(seccomp|apparmor)=unconfined$/,
-];
+/** Flags that are never allowed, in any form or with any value. */
+const ALWAYS_FORBIDDEN = new Set([
+  '-v', '--volume', '--mount', '--volumes-from', '--device', '--device-cgroup-rule', '--gpus', '--privileged',
+  '--cap-add', '-p', '--publish', '-P', '--publish-all', '--env-file',
+]);
+/** Namespace flags: forbidden when joined to the host or to another container. */
+const NAMESPACE_FLAGS = new Set(['--network', '--net', '--pid', '--ipc', '--uts', '--userns', '--cgroupns']);
+/** Short flags docker accepts with an attached value (`-v/x`, `-p80:80`, `-eKEY=V`). */
+const ATTACHED_SHORT = ['-v', '-p', '-e'];
 
-/** Defense in depth: refuses host mounts, host namespaces, privilege, published ports, and SSH agent env. */
+/**
+ * Defense in depth: refuses host mounts, env files, host or container namespaces, privilege, published
+ * ports, unconfined security profiles, and SSH agent env, in attached (`--flag=v`, `-vX`) and split
+ * (`--flag v`) forms.
+ */
 export function assertNoForbiddenDockerArgs(args: string[]): void {
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
-    if (FORBIDDEN_FLAGS.some((re) => re.test(a))) throw new VfError(`forbidden docker argument "${a}"`);
-    if ((a === '--network' || a === '--net' || a === '--pid' || a === '--ipc') && args[i + 1] === 'host') {
-      throw new VfError(`forbidden docker argument "${a} host"`);
+    let flag = a;
+    let value: string | undefined;
+    if (a.startsWith('--') && a.includes('=')) {
+      flag = a.slice(0, a.indexOf('='));
+      value = a.slice(a.indexOf('=') + 1);
+    } else if (/^-[A-Za-z]./.test(a) && ATTACHED_SHORT.includes(a.slice(0, 2))) {
+      flag = a.slice(0, 2);
+      value = a.slice(2);
     }
-    if ((a === '--env' || a === '-e') && /^SSH_AUTH_SOCK=/.test(args[i + 1] ?? '')) throw new VfError('forbidden docker argument: SSH_AUTH_SOCK');
+    const val = () => value ?? args[i + 1] ?? '';
+    const bad = (why: string) => {
+      throw new VfError(`forbidden docker argument "${a}": ${why}`);
+    };
+    if (ALWAYS_FORBIDDEN.has(flag)) bad('mounts, devices, privilege, env files, and published ports are never allowed');
+    if (NAMESPACE_FLAGS.has(flag) && (val() === 'host' || val().startsWith('container:'))) bad('host or shared container namespaces');
+    if (flag === '--security-opt' && /^(seccomp|apparmor)[=:]unconfined$|^no-new-privileges[=:]false$|^label[=:]disable$/.test(val())) {
+      bad('security profile disabled');
+    }
+    if ((flag === '--env' || flag === '-e') && /^SSH_AUTH_SOCK(=|$)/.test(val())) bad('SSH_AUTH_SOCK');
   }
 }
 
@@ -185,8 +207,8 @@ export class HardenedContainerDriver implements RoomDriver {
     return r.stdout.trim() !== '';
   }
 
+  /** Removes room, relay, and network. The handle is marked destroyed only when every step succeeded, so a failure can be retried. */
   private async teardown(handle: RoomHandle): Promise<void> {
-    handle.destroyed = true;
     const errors: string[] = [];
     const attempt = async (args: string[]) => {
       const r = await this.runner('docker', args, { timeoutMs: this.timeoutMs });
@@ -196,6 +218,7 @@ export class HardenedContainerDriver implements RoomDriver {
     if (handle.gate) await attempt(['rm', '-f', handle.gate]);
     if (handle.network) await attempt(['network', 'rm', handle.network]);
     if (errors.length > 0) throw new VfError(`room cleanup failed: ${errors.join('; ')}`);
+    handle.destroyed = true;
   }
 
   private async docker(args: string[]): Promise<ExecResult> {

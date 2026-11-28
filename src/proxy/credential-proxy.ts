@@ -27,6 +27,8 @@ export interface CredentialProxyOptions {
   addressGuard?: (ip: string) => boolean;
   /** Ports CONNECT may reach (default `[443]`). */
   tunnelPorts?: number[];
+  /** Upstream idle timeout per model call (default 600 s, the builder timeout); expiry fails closed. */
+  upstreamTimeoutMs?: number;
 }
 
 export interface ProxyEvent {
@@ -99,6 +101,7 @@ export async function startCredentialProxy(o: CredentialProxyOptions): Promise<C
   const sockets = new Set<Socket | Duplex>();
   let spentUsd = 0;
   let capExceeded = false;
+  let modelQueue: Promise<void> = Promise.resolve();
 
   const note = (e: ProxyEvent) => {
     if (events.length < 1000) events.push(e);
@@ -141,12 +144,17 @@ export async function startCredentialProxy(o: CredentialProxyOptions): Promise<C
     if (!role) return deny(407, 'missing or invalid session token');
     if (!target.startsWith('/')) return deny(403, 'absolute-form proxying is not allowed');
     if (role === 'prep') return deny(403, 'prep rooms may not call the model API');
+    const route = modelRoute(req.method, target);
+    if (!route) return deny(403, 'only POST /v1/messages and /v1/messages/count_tokens may use the host credential');
     if (!o.credential) return deny(503, 'no model credential configured on the host');
     if (capExceeded || spentUsd >= o.spendCapUsd) return deny(402, `spend cap $${o.spendCapUsd} reached`);
     const up = o.upstream ?? { protocol: 'https:' as const, host: 'api.anthropic.com', port: 443 };
     if (!o.upstream && !o.allowlist.model.includes(up.host)) return deny(403, `${up.host} is not in the model allowlist`);
 
-    void (async () => {
+    const forward = async (): Promise<void> => {
+      if (req.destroyed || res.writableEnded) return; // room gave up while queued
+      // Re-check after waiting in the queue: earlier calls may have spent the budget.
+      if (capExceeded || spentUsd >= o.spendCapUsd) return deny(402, `spend cap $${o.spendCapUsd} reached`);
       let pinned: LookupFunction | undefined;
       if (!o.upstream) {
         const addrs = await lookup(up.host).catch(() => [] as string[]);
@@ -160,27 +168,80 @@ export async function startCredentialProxy(o: CredentialProxyOptions): Promise<C
       headers['accept-encoding'] = 'identity';
       headers[o.credential!.header.toLowerCase()] = o.credential!.value;
       usage.requests++;
-      note({ kind: 'allow', role, target: `${up.host}${target}`, reason: 'model relay' });
+      note({ kind: 'allow', role, target: `${up.host}${target}`, reason: route === 'messages' ? 'model relay' : 'token count relay' });
+      const billable = route === 'messages';
       const send = up.protocol === 'https:' ? httpsRequest : httpRequest;
-      const upstreamReq = send(
-        { host: up.host, port: up.port, method: req.method, path: target, headers, servername: up.host, ...(pinned ? { lookup: pinned } : {}) },
-        (upRes) => {
-          const outHeaders: OutgoingHttpHeaders = {};
-          for (const [k, v] of Object.entries(upRes.headers)) if (!HOP_HEADERS.has(k) && v !== undefined) outHeaders[k] = v;
-          res.writeHead(upRes.statusCode ?? 502, outHeaders);
-          const ok = (upRes.statusCode ?? 500) < 400;
-          const meter = new UsageMeter(String(upRes.headers['content-type'] ?? ''));
-          upRes.on('data', (d: Buffer) => meter.push(d));
-          upRes.on('end', () => charge(meter.finish(), ok));
-          upRes.pipe(res);
-        },
-      );
-      upstreamReq.on('error', () => {
-        if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: { type: 'verifact_proxy', message: 'upstream unreachable' } }));
+
+      await new Promise<void>((done) => {
+        let settled = false;
+        let complete = false;
+        const settle = () => {
+          if (!settled) {
+            settled = true;
+            done();
+          }
+        };
+        /** The call may have been billed but cannot be metered: close the budget for good. */
+        const unmetered = () => {
+          if (billable) capExceeded = true;
+        };
+        const upstreamReq = send(
+          { host: up.host, port: up.port, method: 'POST', path: target, headers, servername: up.host, ...(pinned ? { lookup: pinned } : {}) },
+          (upRes) => {
+            const outHeaders: OutgoingHttpHeaders = {};
+            for (const [k, v] of Object.entries(upRes.headers)) if (!HOP_HEADERS.has(k) && v !== undefined) outHeaders[k] = v;
+            res.writeHead(upRes.statusCode ?? 502, outHeaders);
+            const ok = (upRes.statusCode ?? 500) < 400;
+            const meter = new UsageMeter(String(upRes.headers['content-type'] ?? ''));
+            const dropped = () => {
+              if (complete) return;
+              complete = true;
+              if (ok) unmetered();
+              res.destroy(); // end the room's request instead of leaving it hanging
+              settle();
+            };
+            upRes.on('data', (d: Buffer) => meter.push(d));
+            upRes.on('end', () => {
+              if (complete) return;
+              complete = true;
+              if (billable) charge(meter.finish(), ok);
+              settle();
+            });
+            upRes.on('aborted', dropped);
+            upRes.on('error', dropped);
+            upRes.on('close', () => {
+              if (!upRes.complete) dropped();
+            });
+            upRes.pipe(res);
+          },
+        );
+        upstreamReq.on('error', () => {
+          if (complete) return;
+          complete = true;
+          unmetered(); // the request may have reached upstream: billing unknown
+          if (!res.headersSent) {
+            res.writeHead(502, { 'content-type': 'application/json', connection: 'close' });
+            res.end(JSON.stringify({ error: { type: 'verifact_proxy', message: 'upstream connection failed' } }));
+          } else {
+            res.destroy();
+          }
+          settle();
+        });
+        // A silent upstream must not wedge the serialized queue.
+        upstreamReq.setTimeout(o.upstreamTimeoutMs ?? 600_000, () => upstreamReq.destroy(new Error('upstream idle timeout')));
+        res.on('close', () => {
+          if (complete) return;
+          complete = true; // room disconnected mid-call: stop upstream, billing unknown
+          unmetered();
+          upstreamReq.destroy();
+          settle();
+        });
+        req.pipe(upstreamReq);
       });
-      req.pipe(upstreamReq);
-    })();
+    };
+
+    // At most one model call in flight per proxy, so a burst can overshoot the cap by one call at most.
+    modelQueue = modelQueue.then(forward, forward).catch(() => undefined);
   });
 
   server.on('connect', (req: IncomingMessage, client: Duplex, head: Buffer) => {
@@ -263,6 +324,26 @@ export async function startCredentialProxy(o: CredentialProxyOptions): Promise<C
         server.close(() => resolve());
       }),
   };
+}
+
+const MODEL_PATHS: Record<string, 'messages' | 'count_tokens'> = {
+  '/v1/messages': 'messages',
+  '/v1/messages/count_tokens': 'count_tokens',
+};
+
+/**
+ * Only `POST /v1/messages` and `POST /v1/messages/count_tokens` (optional simple query such as
+ * `?beta=true`) may carry the host credential. Any `..`, percent-encoded dot, backslash, fragment,
+ * or other path is refused before anything is sent upstream.
+ */
+function modelRoute(method: string | undefined, target: string): 'messages' | 'count_tokens' | null {
+  if (method !== 'POST') return null;
+  if (target.includes('..') || /%2e/i.test(target) || target.includes('\\') || target.includes('#')) return null;
+  const q = target.indexOf('?');
+  const path = q === -1 ? target : target.slice(0, q);
+  const query = q === -1 ? '' : target.slice(q + 1);
+  if (!/^[A-Za-z0-9_.=&-]*$/.test(query)) return null;
+  return MODEL_PATHS[path] ?? null;
 }
 
 function candidateTokens(h: IncomingHttpHeaders): string[] {

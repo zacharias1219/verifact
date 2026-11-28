@@ -275,6 +275,20 @@ describe('HardenedContainerDriver', () => {
     expect(existsSync(dest)).toBe(false);
   });
 
+  it('keeps a room destroyable when cleanup partly fails, so destroy() can be retried (QA PR #2 low item 2)', async () => {
+    let failRm = true;
+    const d = fakeDocker({ fail: (a) => a[0] === 'rm' && a[2]?.endsWith('-gate') === true && failRm });
+    const driver = new HardenedContainerDriver({ runner: d.runner });
+    const h = await driver.create({ role: 'builder', image: 'node:22-alpine', egress: { proxyPort: 4000, token: 'd'.repeat(64) } });
+    await expect(driver.destroy(h)).rejects.toThrow(/cleanup failed/i);
+    expect(h.destroyed).toBe(false);
+    failRm = false;
+    await driver.destroy(h);
+    expect(h.destroyed).toBe(true);
+    expect(d.sub('rm').filter((c) => c.args[2] === h.gate)).toHaveLength(2);
+    expect(d.calls.filter((c) => c.args[0] === 'network' && c.args[1] === 'rm')).toHaveLength(2);
+  });
+
   it('refuses to copy out over an existing host path', async () => {
     const d = fakeDocker();
     const driver = new HardenedContainerDriver({ runner: d.runner });
@@ -299,6 +313,28 @@ describe('assertNoForbiddenDockerArgs', () => {
     [['create', '-p', '80:80', 'img']],
     [['create', '--device', '/dev/x', 'img']],
     [['create', '--env', 'SSH_AUTH_SOCK=/x', 'img']],
+    // QA PR #2 low item 1: attached and split variants.
+    [['create', '-v/c:/x', 'img']],
+    [['create', '-vC:\\:/host', 'img']],
+    [['create', '-p80:80', 'img']],
+    [['create', '-P', 'img']],
+    [['create', '--env=SSH_AUTH_SOCK=/x', 'img']],
+    [['create', '-eSSH_AUTH_SOCK=/x', 'img']],
+    [['create', '-e', 'SSH_AUTH_SOCK=/x', 'img']],
+    [['create', '--env-file', 'secrets.env', 'img']],
+    [['create', '--env-file=secrets.env', 'img']],
+    [['create', '--network=container:other', 'img']],
+    [['create', '--network', 'container:other', 'img']],
+    [['create', '--net=container:other', 'img']],
+    [['create', '--pid', 'container:other', 'img']],
+    [['create', '--ipc=container:other', 'img']],
+    [['create', '--security-opt', 'seccomp=unconfined', 'img']],
+    [['create', '--security-opt', 'apparmor=unconfined', 'img']],
+    [['create', '--security-opt', 'no-new-privileges=false', 'img']],
+    [['create', '--privileged=true', 'img']],
+    [['create', '--mount=type=bind,src=/,dst=/h', 'img']],
+    [['create', '--volume', 'x:/y', 'img']],
+    [['create', '--cap-add', 'NET_ADMIN', 'img']],
   ])('rejects %j', (args) => {
     expect(() => assertNoForbiddenDockerArgs(args)).toThrow(/forbidden/i);
   });

@@ -11,11 +11,17 @@
 - `src/policy/policy.ts`: new optional fields `egressAllowlist` {model, packages} and `priceUsdPerMTok` (default 15/75, a deliberately high estimate; set real list prices).
 - `vf prove` (`src/commands/prove.ts`, `step0-proofs.ts`): 7 proofs; verdict `pass` only if all pass, else `could_not_check` + exit 1 (Docker unreachable or non-Linux engine = nothing runs). Always writes signed `records/<prove-id>/record.json` + `record.sig` + `proofs.json` and self-verifies. P3 uses a host-local mock model endpoint and a random canary key (no real key, no spend).
 
+## QA Strike 1 Fixes (defects C, D, E; repro tests in `tests/unit/credential-proxy-defects.test.ts`, red first)
+- C: host key only for `POST /v1/messages` and `POST /v1/messages/count_tokens` (simple query allowed); `..`, `%2e`, `\`, `#`, other paths/methods -> 403 locally. count_tokens is not billed.
+- D: one model call in flight per proxy; each queued call re-checks spend and cap before forwarding (10 x $1 vs $2.50 cap -> 3 forwarded).
+- E: upstream abort/error/premature close, request error, room disconnect, or 600 s idle timeout -> cap trips for status < 400 (402 after) and the room response is ended.
+- Low items: docker arg guard normalizes attached/split forms (`-vX`, `-p80:80`, `--env=SSH_AUTH_SOCK`, `--env-file`, `container:` namespaces, split `--security-opt` unconfined); rooms marked destroyed only after teardown succeeds (container and sbx).
+
 ## Passing Checks (Windows 11, Node 25.9.0, Docker Desktop 29.9.3 linux, 2026-11-28)
 - `npm run lint` 0 problems; `npm run typecheck` 0 errors; `npm run build` OK
-- `npm test` -> 14 files passed, 1 skipped; 417 passed, 4 skipped (3 macOS-only, 1 opt-in live)
+- `npm test` -> 15 files passed, 1 skipped; 469 passed, 4 skipped (3 macOS-only, 1 opt-in live)
 - `VF_LIVE_DOCKER=1 npx vitest run tests/integration/prove-live.test.ts` -> 1 passed (7/7 proofs, no leftover containers or networks)
-- Built CLI: `vf init` (dpapi) + `vf prove` -> 7/7 pass, exit 0, ~38 s; `vf verify <prove-id>` exit 0; one flipped byte in record.json -> exit 1
+- Built CLI: `vf init` (dpapi) + `vf prove` -> 7/7 pass, exit 0, ~38 s; `vf verify <prove-id>` exit 0
 
 ## Known Gaps / Notes for QA
 - CI cannot run live proofs (Windows runners use Windows containers, macOS runners have no Docker); run the live test locally.
