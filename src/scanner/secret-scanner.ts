@@ -35,9 +35,13 @@ const SIGNATURES: { id: string; re: RegExp }[] = [
   { id: 'bearer-token', re: /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*/gi },
 ];
 
-/** `<name containing secret|token|password|key...> [:=] "<value>"` */
+/**
+ * `<name that is, starts with, or contains secret|token|password|api key...> [:=] "<value>"`. The value is
+ * any run of non-space, non-quote characters, so symbol-heavy passwords count.
+ */
 const ASSIGNMENT =
-  /([A-Za-z_][A-Za-z0-9_.-]*?(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth|credential|client[_-]?secret)[A-Za-z0-9_.-]*)["']?\s*[:=]\s*["'`]?([A-Za-z0-9+/=_\-.~]{16,})["'`]?/gi;
+  /(?<![A-Za-z0-9_])([A-Za-z0-9_.-]*?(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth|credential|client[_-]?secret)[A-Za-z0-9_.-]*)["']?\s*[:=]\s*["'`]?([^\s"'`]{16,})/gi;
+const TRAILING_PUNCT = /[;,)}\]]+$/;
 const PLACEHOLDER = /^(x+|\*+|0+|changeme|change[_-]me|your[_-].*|example.*|placeholder.*|dummy.*|redacted.*|todo.*)$/i;
 const MEMBER_EXPR = /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)+$/;
 
@@ -92,8 +96,7 @@ export function scanTree(dir: string, paths: string[], opts: { allowlist: readon
     const fileDigest = createHash('sha256').update(buf).digest('hex');
     if (!SAFE_ENV.test(base) && SENSITIVE_NAME.some((re) => re.test(base))) add(0, 'sensitive-filename', fileDigest);
 
-    const binary = buf.subarray(0, 8192).includes(0);
-    const text = buf.toString(binary ? 'latin1' : 'utf8');
+    const { text, binary } = decodeForScan(buf);
     if (/^\.(npmrc|pypirc)$/i.test(base) && registryFileHasCredential(base, text)) add(0, 'registry-credentials-file', fileDigest);
 
     const lines = text.split(/\r?\n/);
@@ -111,7 +114,7 @@ export function scanTree(dir: string, paths: string[], opts: { allowlist: readon
       if (binary) return;
       ASSIGNMENT.lastIndex = 0;
       for (const m of line.matchAll(ASSIGNMENT)) {
-        const value = m[2] ?? '';
+        const value = (m[2] ?? '').replace(TRAILING_PUNCT, '');
         const start = (m.index ?? 0) + m[0].lastIndexOf(value);
         if (covered.some(([a, b]) => start >= a && start < b)) continue;
         if (looksLikeSecret(value)) add(i + 1, 'high-entropy-assignment', value);
@@ -120,6 +123,39 @@ export function scanTree(dir: string, paths: string[], opts: { allowlist: readon
   }
   const findings = all.filter((f) => !allow.has(f.digest));
   return { findings, suppressed: all.length - findings.length, filesScanned: paths.length };
+}
+
+/**
+ * UTF-16 text (BOM, or the alternating-NUL pattern of ASCII text, e.g. PowerShell 5.1 `Out-File`) is
+ * decoded before matching; other NUL-bearing files are scanned as Latin-1 binary.
+ */
+export function decodeForScan(buf: Buffer): { text: string; binary: boolean } {
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return { text: buf.subarray(2).toString('utf16le'), binary: false };
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) return { text: swap16(buf.subarray(2)).toString('utf16le'), binary: false };
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return { text: buf.subarray(3).toString('utf8'), binary: false };
+  const head = buf.subarray(0, 8192);
+  if (!head.includes(0)) return { text: buf.toString('utf8'), binary: false };
+  const pairs = Math.floor(head.length / 2);
+  if (pairs >= 2) {
+    let le = 0;
+    let be = 0;
+    for (let i = 0; i + 1 < head.length; i += 2) {
+      if (head[i] !== 0 && head[i + 1] === 0) le++;
+      else if (head[i] === 0 && head[i + 1] !== 0) be++;
+    }
+    if (le / pairs >= 0.9) return { text: buf.toString('utf16le'), binary: false };
+    if (be / pairs >= 0.9) return { text: swap16(buf).toString('utf16le'), binary: false };
+  }
+  return { text: buf.toString('latin1'), binary: true };
+}
+
+function swap16(b: Buffer): Buffer {
+  const out = Buffer.alloc(b.length - (b.length % 2));
+  for (let i = 0; i + 1 < b.length; i += 2) {
+    out[i] = b[i + 1]!;
+    out[i + 1] = b[i]!;
+  }
+  return out;
 }
 
 function registryFileHasCredential(base: string, text: string): boolean {

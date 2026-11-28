@@ -80,7 +80,15 @@ export function planDependencyPrep(snapshotDir: string): { plans: DepPlan[]; uns
   }
 
   if (has('requirements.txt')) {
-    plan('python', ['requirements.txt']);
+    const bad = invalidRequirementLines(readFileSync(join(snapshotDir, 'requirements.txt'), 'utf8'));
+    if (bad.length > 0) {
+      // Line numbers only: a refused line may hold a URL with credentials.
+      unsupported.push(
+        `requirements.txt line(s) ${bad.slice(0, 10).join(', ')} are not plain pinned "name==version" requirements (pip options, URLs, editable installs, markers, and line continuations are refused)`,
+      );
+    } else {
+      plan('python', ['requirements.txt']);
+    }
   } else {
     const pyLock = ['uv.lock', 'poetry.lock', 'Pipfile.lock', 'Pipfile'].find(has);
     if (pyLock) unsupported.push(`${pyLock} is not supported for offline prep yet (commit a pinned requirements.txt)`);
@@ -92,6 +100,23 @@ export function planDependencyPrep(snapshotDir: string): { plans: DepPlan[]; uns
     }
   }
   return { plans, unsupported };
+}
+
+const PINNED_REQUIREMENT = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[[A-Za-z0-9._-]+(?:,[A-Za-z0-9._-]+)*\])?\s*==\s*[0-9][A-Za-z0-9.+!_-]*$/;
+
+/**
+ * pip applies options found inside requirements files after the command line (e.g. `--no-binary :all:`
+ * would re-enable source builds), so only blank lines, comments, and `name[extras]==version` are allowed.
+ * Returns 1-based numbers of refused lines.
+ */
+export function invalidRequirementLines(text: string): number[] {
+  const bad: number[] = [];
+  text.split(/\r?\n/).forEach((raw, i) => {
+    const line = raw.replace(/(^|\s)#.*$/, '').trim();
+    if (line === '') return;
+    if (line.startsWith('-') || line.includes('@') || line.includes('://') || line.endsWith('\\') || !PINNED_REQUIREMENT.test(line)) bad.push(i + 1);
+  });
+  return bad;
 }
 
 /** Read and verify a cache entry. Missing = null; half-present, malformed, or mismatched = tampered (throws). */
@@ -226,6 +251,9 @@ export interface DependencyGate {
  */
 export function evaluateDependencyGate(risk: RiskResult, approvedDigest?: string): DependencyGate {
   if (risk.dependencyChanges.length === 0) return { status: 'clear', diffDigest: null, changes: [] };
-  const diffDigest = sha256(canonicalize(risk.dependencyChanges));
-  return { status: approvedDigest === diffDigest ? 'approved' : 'pending_approval', diffDigest, changes: risk.dependencyChanges };
+  // Bound to the full raw diff of every dependency file (not the capped display lists). A null digest
+  // (content that cannot be bound) can never be approved.
+  const diffDigest = risk.dependencyDigest;
+  const approved = diffDigest !== null && approvedDigest !== undefined && approvedDigest === diffDigest;
+  return { status: approved ? 'approved' : 'pending_approval', diffDigest, changes: risk.dependencyChanges };
 }

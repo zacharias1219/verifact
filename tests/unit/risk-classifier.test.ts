@@ -144,8 +144,8 @@ describe('classifyPatch', () => {
     const r = classifyPatch(d);
     expect(r.level).toBe('High');
     expect(r.dependencyChanges).toEqual([
-      { file: 'package.json', ecosystem: 'node', added: ['"left-pad": "1.3.0",', '"evil-pkg": "^9.9.9"'], removed: ['"left-pad": "1.0.0"'] },
-      { file: 'requirements.txt', ecosystem: 'python', added: ['new 0'], removed: [] },
+      { file: 'package.json', ecosystem: 'node', added: ['"left-pad": "1.3.0",', '"evil-pkg": "^9.9.9"'], removed: ['"left-pad": "1.0.0"'], truncated: false },
+      { file: 'requirements.txt', ecosystem: 'python', added: ['new 0'], removed: [], truncated: false },
     ]);
   });
 

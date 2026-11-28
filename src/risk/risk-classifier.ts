@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { canonicalize } from '../crypto/canonical-json.js';
 import { VfError } from '../errors.js';
 
 export type RiskLevel = 'Low' | 'Normal' | 'High';
@@ -11,16 +13,22 @@ export interface DiffFile {
   binary: boolean;
   oldMode: string | null;
   newMode: string | null;
-  /** Trimmed added/removed hunk lines (first 500 each), kept for the dependency diff summary. */
+  /** Trimmed added/removed hunk lines (first 500 each), kept for the dependency diff summary only. */
   addedLines: string[];
   removedLines: string[];
+  /** True when the display lists above were capped. */
+  truncated: boolean;
+  /** Every diff line of this file, untrimmed (headers, modes, hunks, binary patch data): the approval digest input. */
+  raw: string[];
 }
 
 export interface DependencyChange {
   file: string;
   ecosystem: 'node' | 'python';
+  /** Display summary, capped at 500 lines each; never the approval basis. */
   added: string[];
   removed: string[];
+  truncated: boolean;
 }
 
 export interface RiskResult {
@@ -28,8 +36,13 @@ export interface RiskResult {
   reasons: string[];
   files: DiffFile[];
   totals: { files: number; changedLines: number };
-  /** Non-empty whenever a dependency manifest or lockfile changed: input to the approval gate. */
+  /** Non-empty whenever a dependency manifest or lockfile changed: shown to the human approver. */
   dependencyChanges: DependencyChange[];
+  /**
+   * SHA-256 over the full raw diff of every dependency file. Null when there are no dependency changes or
+   * when the change cannot be bound to content (a binary lockfile diff without patch data): unapprovable.
+   */
+  dependencyDigest: string | null;
 }
 
 export interface RiskOptions {
@@ -76,6 +89,7 @@ export function parseUnifiedDiff(text: string): DiffFile[] {
   let inBinaryPatch = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
+    if (cur && !(line.startsWith('diff --git ') && oldLeft <= 0 && newLeft <= 0)) cur.raw.push(line);
     if (oldLeft > 0 || newLeft > 0) {
       const c = line[0];
       if (c === ' ' || (line === '' && i < lines.length - 1)) {
@@ -84,11 +98,11 @@ export function parseUnifiedDiff(text: string): DiffFile[] {
       } else if (c === '-') {
         oldLeft--;
         cur!.deleted++;
-        keep(cur!.removedLines, line.slice(1));
+        if (!keep(cur!.removedLines, line.slice(1))) cur!.truncated = true;
       } else if (c === '+') {
         newLeft--;
         cur!.added++;
-        keep(cur!.addedLines, line.slice(1));
+        if (!keep(cur!.addedLines, line.slice(1))) cur!.truncated = true;
       } else if (c === '\\') {
         /* no newline at end of file */
       } else {
@@ -99,7 +113,7 @@ export function parseUnifiedDiff(text: string): DiffFile[] {
     if (line.startsWith('diff --git ')) {
       inBinaryPatch = false;
       const [a, b] = splitGitHeader(line.slice('diff --git '.length));
-      cur = { oldPath: a, newPath: b, status: 'modified', added: 0, deleted: 0, binary: false, oldMode: null, newMode: null, addedLines: [], removedLines: [] };
+      cur = { oldPath: a, newPath: b, status: 'modified', added: 0, deleted: 0, binary: false, oldMode: null, newMode: null, addedLines: [], removedLines: [], truncated: false, raw: [line] };
       files.push(cur);
       continue;
     }
@@ -153,7 +167,7 @@ export function classifyPatch(diff: string, opts: RiskOptions = {}): RiskResult 
   try {
     files = parseUnifiedDiff(diff);
   } catch (e) {
-    return { level: 'High', reasons: [(e as Error).message], files: [], totals: { files: 0, changedLines: 0 }, dependencyChanges: [] };
+    return { level: 'High', reasons: [(e as Error).message], files: [], totals: { files: 0, changedLines: 0 }, dependencyChanges: [], dependencyDigest: null };
   }
   const custom = (opts.highGlobs ?? []).map((g) => ({ g, re: globToRegExp(g) }));
   const reasons: string[] = [];
@@ -161,7 +175,10 @@ export function classifyPatch(diff: string, opts: RiskOptions = {}): RiskResult 
   for (const f of files) {
     const paths = [f.oldPath, f.newPath].filter((p): p is string => p !== null);
     for (const p of new Set(paths)) {
-      const lower = p.toLowerCase();
+      // eslint-disable-next-line no-control-regex
+      if (/[\\\x00-\x1f\x7f]/.test(p)) reasons.push(`path contains a backslash or control character: ${JSON.stringify(p)}`);
+      // Treat backslashes as separators so `src\auth` still matches the auth rule.
+      const lower = p.toLowerCase().replace(/\\/g, '/');
       const base = lower.split('/').pop() ?? lower;
       for (const r of HIGH_RULES) if (r.test(lower, base)) reasons.push(`${r.why}: ${p}`);
       for (const c of custom) if (c.re.test(lower) || (!c.g.includes('/') && c.re.test(base))) reasons.push(`policy riskHighGlobs "${c.g}": ${p}`);
@@ -170,6 +187,7 @@ export function classifyPatch(diff: string, opts: RiskOptions = {}): RiskResult 
     if (f.binary) reasons.push(`binary change: ${f.newPath ?? f.oldPath}`);
     const modes = [f.oldMode, f.newMode];
     if (modes.includes('120000')) reasons.push(`symlink mode: ${f.newPath ?? f.oldPath}`);
+    if (modes.includes('160000')) reasons.push(`submodule (gitlink) change: ${f.newPath ?? f.oldPath}`);
     if (f.newMode === '100755' && f.oldMode !== '100755') reasons.push(`executable mode: ${f.newPath ?? f.oldPath}`);
     else if (f.oldMode === '100755' && f.newMode !== null && f.newMode !== '100755') reasons.push(`executable mode change: ${f.newPath ?? f.oldPath}`);
   }
@@ -178,20 +196,36 @@ export function classifyPatch(diff: string, opts: RiskOptions = {}): RiskResult 
   if (changedLines > maxLines) reasons.push(`patch changes ${changedLines} lines (> ${maxLines})`);
 
   const dependencyChanges: DependencyChange[] = [];
+  const depFiles: DiffFile[] = [];
   for (const f of files) {
-    const base = (f.newPath ?? f.oldPath ?? '').toLowerCase().split('/').pop() ?? '';
-    const oldBase = (f.oldPath ?? '').toLowerCase().split('/').pop() ?? '';
+    const base = (f.newPath ?? f.oldPath ?? '').toLowerCase().replace(/\\/g, '/').split('/').pop() ?? '';
+    const oldBase = (f.oldPath ?? '').toLowerCase().replace(/\\/g, '/').split('/').pop() ?? '';
     const eco = NODE_DEPS.test(base) || NODE_DEPS.test(oldBase) ? 'node' : PY_DEPS.test(base) || PY_DEPS.test(oldBase) ? 'python' : null;
-    if (eco) dependencyChanges.push({ file: (f.newPath ?? f.oldPath)!, ecosystem: eco, added: f.addedLines, removed: f.removedLines });
+    if (eco) {
+      dependencyChanges.push({ file: (f.newPath ?? f.oldPath)!, ecosystem: eco, added: f.addedLines, removed: f.removedLines, truncated: f.truncated });
+      depFiles.push(f);
+    }
   }
+  // A binary dependency diff without patch data cannot be bound to its content: leave it unapprovable.
+  const unbindable = depFiles.some((f) => f.binary && !f.raw.includes('GIT binary patch'));
+  const dependencyDigest =
+    depFiles.length === 0 || unbindable
+      ? null
+      : createHash('sha256')
+          .update(canonicalize(depFiles.map((f) => ({ oldPath: f.oldPath, newPath: f.newPath, raw: f.raw }))))
+          .digest('hex');
 
   const level: RiskLevel = reasons.length > 0 ? 'High' : allDocs ? 'Low' : 'Normal';
-  return { level, reasons, files, totals: { files: files.length, changedLines }, dependencyChanges };
+  return { level, reasons, files, totals: { files: files.length, changedLines }, dependencyChanges, dependencyDigest };
 }
 
-function keep(list: string[], s: string): void {
+/** Adds a trimmed display line; returns false when the display cap dropped it. */
+function keep(list: string[], s: string): boolean {
   const t = s.trim();
-  if (t !== '' && list.length < MAX_KEPT_LINES) list.push(t);
+  if (t === '') return true;
+  if (list.length >= MAX_KEPT_LINES) return false;
+  list.push(t);
+  return true;
 }
 
 function stripPrefix(p: string, prefix: string): string {

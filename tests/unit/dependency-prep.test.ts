@@ -233,7 +233,7 @@ describe('evaluateDependencyGate (High-Risk dependency approval)', () => {
     const g = evaluateDependencyGate(classifyPatch(depPatch));
     expect(g.status).toBe('pending_approval');
     expect(g.diffDigest).toMatch(/^[0-9a-f]{64}$/);
-    expect(g.changes).toEqual([{ file: 'package.json', ecosystem: 'node', added: ['"a": "2"'], removed: ['"a": "1"'] }]);
+    expect(g.changes).toEqual([{ file: 'package.json', ecosystem: 'node', added: ['"a": "2"'], removed: ['"a": "1"'], truncated: false }]);
   });
 
   it('is approved only by the digest of this exact package diff', () => {
