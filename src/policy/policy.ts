@@ -22,6 +22,10 @@ export interface Policy {
    * high estimate; set your model's list prices here. Cache tokens are billed at the input rate.
    */
   priceUsdPerMTok: { input: number; output: number };
+  /** SHA-256 digests of secret-scanner findings the user explicitly accepted (e.g. test fixtures). */
+  secretScanAllowlist: string[];
+  /** Extra path globs that escalate a patch to High risk. Cannot downgrade built-in High paths. */
+  riskHighGlobs: string[];
 }
 
 const DEFAULT_EGRESS: EgressAllowlist = Object.freeze({
@@ -39,6 +43,8 @@ export const DEFAULT_POLICY: Readonly<Policy> = Object.freeze({
   staleCheckThreshold: 20,
   egressAllowlist: DEFAULT_EGRESS,
   priceUsdPerMTok: DEFAULT_PRICE,
+  secretScanAllowlist: Object.freeze([]) as unknown as string[],
+  riskHighGlobs: Object.freeze([]) as unknown as string[],
 });
 
 const INTEGER_FIELDS = ['maxAttempts', 'builderTimeoutSec', 'judgeTimeoutSec', 'staleCheckThreshold'] as const;
@@ -87,7 +93,27 @@ export function parsePolicy(text: string): Policy {
     staleCheckThreshold: obj.staleCheckThreshold as number,
     egressAllowlist: obj.egressAllowlist === undefined ? copyEgress(DEFAULT_EGRESS) : parseEgress(obj.egressAllowlist),
     priceUsdPerMTok: obj.priceUsdPerMTok === undefined ? { ...DEFAULT_PRICE } : parsePrice(obj.priceUsdPerMTok),
+    secretScanAllowlist: obj.secretScanAllowlist === undefined ? [] : parseDigests(obj.secretScanAllowlist),
+    riskHighGlobs: obj.riskHighGlobs === undefined ? [] : parseGlobs(obj.riskHighGlobs),
   };
+}
+
+function parseDigests(v: unknown): string[] {
+  if (!Array.isArray(v)) throw new VfError('policy.json field "secretScanAllowlist" must be an array of SHA-256 digests');
+  return v.map((d: unknown) => {
+    if (typeof d !== 'string' || !/^[0-9a-f]{64}$/i.test(d)) throw new VfError('policy.json secretScanAllowlist entries must be 64-hex SHA-256 digests');
+    return d.toLowerCase();
+  });
+}
+
+function parseGlobs(v: unknown): string[] {
+  if (!Array.isArray(v)) throw new VfError('policy.json field "riskHighGlobs" must be an array of path globs');
+  return v.map((g: unknown) => {
+    if (typeof g !== 'string' || !/^[A-Za-z0-9._*?/{},@+-]+$/.test(g) || g.split('/').includes('..') || g.startsWith('/')) {
+      throw new VfError(`policy.json riskHighGlobs entry ${JSON.stringify(g)} must be a relative POSIX glob without ".."`);
+    }
+    return g;
+  });
 }
 
 function parseEgress(v: unknown): EgressAllowlist {

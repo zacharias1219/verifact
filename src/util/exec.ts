@@ -24,11 +24,15 @@ export interface ExecResult {
   stderr: string;
   /** Set when the process was killed for exceeding `timeoutMs`. */
   timedOut?: boolean;
+  /** Raw stdout bytes, present when `binary: true` was requested. */
+  stdoutBytes?: Buffer;
 }
 
 export interface ExecOptions {
   input?: string;
   timeoutMs?: number;
+  /** Also return raw stdout bytes (`stdoutBytes`) for binary output such as `git cat-file --batch`. */
+  binary?: boolean;
   /**
    * Directories whose programs must never run (the target repo). Each one also covers its
    * enclosing git work tree. The process cwd is always treated as untrusted.
@@ -98,23 +102,24 @@ export const runCommand: CommandRunner = async (cmd, args, opts = {}) => {
     const child = needsShell
       ? spawn(`"${resolved}" ${args.join(' ')}`, { shell: windowsSystemBinary('cmd.exe'), cwd, env, windowsHide: true })
       : spawn(resolved, args, { shell: false, cwd, env, windowsHide: true });
-    let stdout = '';
+    const out: Buffer[] = [];
     let stderr = '';
     let settled = false;
-    const finish = (r: ExecResult) => {
+    const finish = (r: Omit<ExecResult, 'stdout'>) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      done(r);
+      const bytes = Buffer.concat(out);
+      done({ ...r, stdout: bytes.toString('utf8'), ...(opts.binary ? { stdoutBytes: bytes } : {}) });
     };
     const timer = setTimeout(() => {
       child.kill();
-      finish({ code: null, stdout, stderr: `${stderr}\ntimed out after ${opts.timeoutMs}ms`, timedOut: true });
+      finish({ code: null, stderr: `${stderr}\ntimed out after ${opts.timeoutMs}ms`, timedOut: true });
     }, opts.timeoutMs ?? 60_000);
-    child.stdout.setEncoding('utf8').on('data', (d: string) => (stdout += d));
+    child.stdout.on('data', (d: Buffer) => out.push(d));
     child.stderr.setEncoding('utf8').on('data', (d: string) => (stderr += d));
-    child.on('error', (e) => finish({ code: null, stdout, stderr: e.message }));
-    child.on('close', (code) => finish({ code, stdout, stderr }));
+    child.on('error', (e) => finish({ code: null, stderr: e.message }));
+    child.on('close', (code) => finish({ code, stderr }));
     child.stdin.on('error', () => undefined);
     child.stdin.end(opts.input ?? '');
   });
