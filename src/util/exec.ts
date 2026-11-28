@@ -29,7 +29,8 @@ export interface ExecResult {
 }
 
 export interface ExecOptions {
-  input?: string;
+  /** Stdin; a Buffer is written as raw bytes (e.g. a tar stream for `docker cp -`). */
+  input?: string | Buffer;
   timeoutMs?: number;
   /** Also return raw stdout bytes (`stdoutBytes`) for binary output such as `git cat-file --batch`. */
   binary?: boolean;

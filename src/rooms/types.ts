@@ -37,6 +37,11 @@ export interface RoomRunOptions {
   workdir?: string;
   env?: Record<string, string>;
   input?: string;
+  /**
+   * Keep the room on a run timeout (default: destroy it). Only for callers such as the Judge that
+   * clean up the timed-out process themselves and must keep running further checks.
+   */
+  keepOnTimeout?: boolean;
 }
 
 export interface RoomExecResult {

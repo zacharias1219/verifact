@@ -100,7 +100,7 @@ interface Call {
 function fakeDocker(opts: { fail?: (args: string[]) => boolean; onCp?: (args: string[]) => void; timeoutExec?: boolean } = {}) {
   const calls: Call[] = [];
   const runner: CommandRunner = async (cmd, args, o) => {
-    calls.push({ cmd, args, input: o?.input, timeoutMs: o?.timeoutMs });
+    calls.push({ cmd, args, input: o?.input === undefined ? undefined : String(o.input), timeoutMs: o?.timeoutMs });
     const ok = (stdout = ''): ExecResult => ({ code: 0, stdout, stderr: '' });
     if (opts.fail?.(args)) return { code: 1, stdout: '', stderr: 'boom' };
     switch (args[0]) {

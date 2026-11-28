@@ -1,28 +1,25 @@
 # Rolling Handoff - verifact
-- Last Merged PR: PR #2 (room drivers, credential proxy, `vf prove`) at `735e66c`
-- Current Branch / Active PR: `feat/pr3-scanner-risk-offline-deps` (PR #3: pre-copy secret scanner, risk classifier, offline dependency prep)
+- Last Merged PR: PR #3 (pre-copy secret scanner, risk classifier, offline dependency prep) at `6d59c56`
+- Current Branch / Active PR: `feat/pr4-examiner-judge-verdict` (PR #4: Examiner room, offline multi-user Judge, strict verdict parser)
 
-## Delivered in PR #3
-- `src/git/snapshot.ts` `exportCommit`: resolves `ref` to a full commit (`rev-parse --verify --end-of-options`, strict ref regex), reads raw blobs via `git ls-tree -r -z` + `git cat-file --batch` (not `git archive`, whose attribute smudge filters can run repo-configured commands on the host). Only committed files; no `.git`, untracked, or ignored files. Symlinks, submodules, unsafe or colliding paths fail closed. Returns files + deterministic tar SHA-256.
-- `src/util/tar.ts`: deterministic ustar/pax writer and validating reader (files and dirs only; rejects links, devices, `..`, absolute, drive, Windows-reserved names, case collisions, bad checksums, truncation). `runCommand` gained `binary: true` -> `stdoutBytes`.
-- `src/scanner/secret-scanner.ts` + `precopy-gate.ts` (AC-3): sensitive filenames (`.env*` except example/sample/template, `*.pem|key|p12|pfx`, `id_rsa*`-style keys, `credentials.json`, `.npmrc`/`.pypirc` with tokens), signatures (Anthropic, OpenAI, AWS, GitHub, Stripe live, Slack, PEM private keys, JWT, bearer), high-entropy secret assignments; binaries scanned; >50 MB or unreadable = finding. Findings are `{path, line, ruleId, digest}` only; digest = sha256(rule, path, value); `policy.json` `secretScanAllowlist` suppresses exact digests. Any finding -> `could_not_check` and the export is deleted.
-- `src/risk/risk-classifier.ts` (AC-6): git diff parser (renames, copies, C-quoted paths, binary, modes, hunk counting; unparseable -> High). High on old OR new path: deps/lockfiles, build/CI/Docker/scripts/configs, checks/hidden-tests/.factory/.git/.githooks, auth/crypto/proxy/payments/db/sql, binary, symlink or exec modes, > 40 files or > 1,500 lines, `policy.json` `riskHighGlobs` (escalate only). Low only when every path is docs/text. `dependencyChanges` summary for the gate.
-- `src/deps/dependency-prep.ts`: plans npm (`package.json` + `package-lock.json`) and pip (`requirements.txt`); pnpm/yarn/bun, uv/poetry/Pipfile, and unpinned manifests are unsupported (fail closed). Key `<eco>-<sha256(image, install cmd, manifest digests)>`; cache `deps-cache/<key>.tar.gz` + `.sha256` (tamper = throw). Prep room gets manifests only; `npm ci --ignore-scripts --no-bin-links`, `pip --only-binary=:all: --target`. `injectPreparedDependencies` re-verifies then copies to `<workspace>/node_modules` or `/vf-python`. `evaluateDependencyGate`: pending until approval names the exact package-diff digest.
-
-## QA Strike 1 Fixes (defects F, G, H + low item; repro tests in `tests/unit/pr3-defects.test.ts`, red first)
-- F: `requirements.txt` accepts only blank, `#` comments, and `name[extras]==version`; any `-` option, `@`, `://`, marker, continuation, or unpinned line -> unsupported before any room (line numbers only, never the line).
-- G: approval digest = sha256 over the full raw diff (headers, modes, hunks, binary patch data) of every dependency file (`RiskResult.dependencyDigest`); 500-line lists are display only with `truncated`; binary lockfile diff without patch data is never approvable.
-- H: UTF-16LE/BE decoded (BOM or alternating NULs); keyword names may equal or start with the keyword (`password`, `apiKey`, `secretKey`); values may contain symbols (same entropy test).
-- Low: gitlink mode `160000` and paths with backslashes or control characters -> High; backslashes treated as separators for path rules.
+## Delivered in PR #4
+- `src/examiner/examiner-room.ts` (AC-4): `draftHiddenTests` needs a pre-copy gate `ok` snapshot; examiner room (proxy token, egress via relay) gets only `/workspace` (snapshot) and `/verifact-task/task.md`; runs a pluggable `ExaminerAdapter` (`MockExaminerAdapter`; `ClaudeCodeExaminerAdapter` = `claude -p ... --output-format json --allowedTools Read,Grep,Glob`, unverified live); strict `validateDrafts`; room destroyed and token revoked in `finally`. Drafts stay in memory.
+- Human Approval Gate: `commitApprovedHiddenTests` requires an explicit `approve` / `approve_with_edits` / `reject`; writes once to `hidden-tests/<task-id>/` (`suite.json` with expectedCount, per-file SHA-256, suiteDigest); `loadApprovedSuite` fails closed on tamper, missing, or extra files.
+- `src/judge/judge-room.ts` (AC-5): patch applied on host with `git apply` (fail = could_not_check, no room). One tar via new `copyInTar` (`docker cp -a -`) sets `/verifact-judge` 0700 root (nonce 0600, guard, manifest, hidden tests 0600), `/workspace` owned by runner_app 10001, host `checks/` overlaid as root-owned `/workspace/.verifact-checks` after the patch. Root has no CAP_SETUID under cap-drop ALL, so the host runs each check as `docker exec -u 10001:10001`; `judge_guard` (root) stages one hidden test at a time in an unlistable 0711 dir, records results (hidden only after staging), and writes `verdict.json` 0600 with the nonce. `kill -9 -1` as runner_app after every check. Room always destroyed.
+- `src/judge/verdict-parser.ts`: only verdict.json; exact schema and keys, constant-time nonce, expected and executed counts, total > 0; pass / fail / could_not_check. `src/judge/retry-redactor.ts`: unmet requirementLabel + `assertion_failed` (exit 1) / `exit_nonzero` / `timeout` only.
+- Infra: tar entries carry uid/gid and dir modes; `runCommand` accepts Buffer stdin; `RoomRunOptions.keepOnTimeout`.
+- Scanner: plain public http(s) URLs (no userinfo, query, or fragment) are not high-entropy findings.
 
 ## Passing Checks (Windows 11, Node 25.9.0, Docker Desktop 29.9.3 linux, 2026-11-28)
 - `npm run lint` 0 problems; `npm run typecheck` 0 errors; `npm run build` OK
-- `npm test` -> 22 files passed, 2 skipped; 875 passed, 5 skipped (3 macOS-only, 2 opt-in live)
-- `VF_LIVE_DOCKER=1 npx vitest run` -> 24 files; 877 passed, 3 skipped (macOS-only); 0 leftover containers/networks
+- `npm test` -> 27 files passed, 3 skipped; 1175 passed, 7 skipped (3 macOS-only, 4 opt-in live)
+- `VF_LIVE_DOCKER=1 npx vitest run` -> 30 files; 1179 passed, 3 skipped (macOS-only); 0 leftover containers/networks
+- Live judge: runner_app denied nonce, `/verifact-judge` listing, hidden sources, verdict write, staging listing, and checks rewrite (EACCES); `/verifact-judge 700 0:0`, verdict `600 0:0`, `/workspace 755 10001:10001`, network none; detached leftover process killed; forged "VERDICT: PASS" run = fail.
 
 ## Known Gaps / Notes for QA
-- Not wired into a command yet: `vf run` (PR #5) calls the pre-copy gate, prep, classifier, and dependency gate.
-- Images still pulled by tag; sbx and macOS Keychain still fake/mocked only; real Anthropic traffic in PR #5.
+- Judge image must provide `node` (guard runs on node); Python tests use the node image plus prepared `/vf-python` only if python exists in the image (PR #5 image work).
+- Claude Code examiner adapter tested only with fixture outputs; live use needs an image with Claude Code (PR #5).
+- Images still pulled by tag; sbx and macOS Keychain still fake/mocked only.
 
 ## Next Slice
-- PR #4 `feat/pr4-examiner-judge-verdict` after PR #3 passes QA and merges.
+- PR #5 `feat/pr5-controller-proof-mistakes` after PR #4 passes QA and merges.

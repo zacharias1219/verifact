@@ -1,0 +1,253 @@
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  ClaudeCodeExaminerAdapter,
+  MockExaminerAdapter,
+  commitApprovedHiddenTests,
+  draftHiddenTests,
+  loadApprovedSuite,
+  validateDrafts,
+} from '../../src/examiner/examiner-room.js';
+import type { HiddenTestDraft } from '../../src/examiner/examiner-room.js';
+import type { PrecopyResult } from '../../src/scanner/precopy-gate.js';
+import type { RoomCreateOptions, RoomDriver, RoomHandle, RoomRunOptions } from '../../src/rooms/types.js';
+import { initHostStore, resolveHostStore } from '../../src/store/host-store.js';
+import { cleanupTempDirs, makeGitRepo, makeTempDir } from '../helpers.js';
+
+afterEach(cleanupTempDirs);
+
+const draft = (id: string, over: Partial<HiddenTestDraft> = {}): HiddenTestDraft => ({
+  id,
+  requirementLabel: `requirement ${id}`,
+  filename: `${id}.test.js`,
+  content: `require('assert').strictEqual(require('/workspace/src/add.js')(1, 2), 3);\n`,
+  command: ['node', '{test}'],
+  ...over,
+});
+
+function store() {
+  const repo = makeGitRepo();
+  const s = resolveHostStore(repo, { platform: process.platform, env: { VERIFACT_HOME: makeTempDir('vf-home-') }, homedir: makeTempDir() });
+  initHostStore(s, repo, process.platform);
+  return s;
+}
+
+function okSnapshot(): PrecopyResult {
+  const dir = makeTempDir('vf-snap-');
+  writeFileSync(join(dir, 'README.md'), '# demo\n');
+  return { verdict: 'ok', snapshot: { commit: 'c'.repeat(40), dir, files: [{ path: 'README.md', size: 7, mode: 0o644 }], archiveSha256: 'd'.repeat(64) }, suppressed: 0 };
+}
+
+function fakeDriver(stdout: string, opts: { runExit?: number; failCreate?: boolean } = {}) {
+  const calls: { op: string; args: unknown[] }[] = [];
+  const copied: { host: string; dest: string; files: string[] }[] = [];
+  const driver: RoomDriver = {
+    kind: 'container',
+    async create(o: RoomCreateOptions) {
+      calls.push({ op: 'create', args: [o] });
+      if (opts.failCreate) throw new Error('create failed');
+      return { id: 'ex-1', role: o.role, kind: 'container', destroyed: false } as RoomHandle;
+    },
+    async copyIn(h, host, dest) {
+      calls.push({ op: 'copyIn', args: [h.id, host, dest] });
+      copied.push({ host, dest, files: readdirSync(host).sort() });
+    },
+    async run(h, cmd: string[], o: RoomRunOptions) {
+      calls.push({ op: 'run', args: [h.id, cmd, o] });
+      return { exitCode: opts.runExit ?? 0, stdout, stderr: '', timedOut: false };
+    },
+    async copyOut() {
+      throw new Error('examiner never copies out');
+    },
+    async destroy(h) {
+      calls.push({ op: 'destroy', args: [h.id] });
+      h.destroyed = true;
+    },
+  };
+  return { driver, calls, copied };
+}
+function fakeProxy() {
+  const issued: string[] = [];
+  const revoked: string[] = [];
+  return { port: 45002, issued, revoked, issueToken: (role: string) => (issued.push(role), 'e'.repeat(64)), revokeToken: (t: string) => void revoked.push(t) };
+}
+
+describe('validateDrafts', () => {
+  it('accepts well-formed drafts', () => {
+    expect(validateDrafts({ tests: [draft('t1'), draft('t2', { filename: 'sub/t2.test.py', command: ['python', '{test}'] })] })).toHaveLength(2);
+  });
+
+  it.each([
+    ['no tests', { tests: [] }],
+    ['not an object', 'tests'],
+    ['duplicate ids', { tests: [draft('t1'), draft('t1', { filename: 'other.js' })] }],
+    ['duplicate filenames', { tests: [draft('t1'), draft('t2', { filename: 't1.test.js' })] }],
+    ['traversal filename', { tests: [draft('t1', { filename: '../escape.js' })] }],
+    ['absolute filename', { tests: [draft('t1', { filename: '/etc/x.js' })] }],
+    ['backslash filename', { tests: [draft('t1', { filename: 'a\\b.js' })] }],
+    ['hidden dotfile', { tests: [draft('t1', { filename: '.evil.js' })] }],
+    ['command without {test}', { tests: [draft('t1', { command: ['node', '-e', '1'] })] }],
+    ['empty command', { tests: [draft('t1', { command: [] })] }],
+    ['NUL in command', { tests: [draft('t1', { command: ['node', '{test}\0'] })] }],
+    ['newline in label', { tests: [draft('t1', { requirementLabel: 'a\nb' })] }],
+    ['empty label', { tests: [draft('t1', { requirementLabel: '' })] }],
+    ['bad id', { tests: [draft('../x')] }],
+    ['unknown field', { tests: [{ ...draft('t1'), runAsRoot: true }] }],
+    ['huge content', { tests: [draft('t1', { content: 'x'.repeat(300 * 1024) })] }],
+  ])('rejects %s', (_n, input) => {
+    expect(() => validateDrafts(input)).toThrow(/draft/i);
+  });
+});
+
+describe('ClaudeCodeExaminerAdapter', () => {
+  const a = new ClaudeCodeExaminerAdapter();
+
+  it('runs Claude Code headless with JSON output and read-only tools, pointing at the task file', () => {
+    const cmd = a.command({ taskFile: '/verifact-task/task.md', workspace: '/workspace' });
+    expect(cmd[0]).toBe('claude');
+    expect(cmd).toContain('--output-format');
+    expect(cmd[cmd.indexOf('--output-format') + 1]).toBe('json');
+    expect(cmd.join(' ')).toContain('/verifact-task/task.md');
+    expect(cmd.join(' ')).not.toMatch(/Bash|Write|Edit/);
+  });
+
+  it.each([
+    ['plain JSON result', JSON.stringify({ tests: [draft('t1')] })],
+    ['fenced JSON result', `Here you go:\n\`\`\`json\n${JSON.stringify({ tests: [draft('t1')] })}\n\`\`\`\n`],
+  ])('parses a %s', (_n, result) => {
+    const stdout = JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result });
+    expect(validateDrafts(a.parse(stdout))).toEqual([draft('t1')]);
+  });
+
+  it.each([
+    ['error result', JSON.stringify({ type: 'result', subtype: 'error_max_turns', is_error: true, result: '' })],
+    ['non-JSON stdout', 'I wrote some tests!'],
+    ['result without JSON', JSON.stringify({ type: 'result', is_error: false, result: 'no json here' })],
+  ])('fails closed on %s', (_n, stdout) => {
+    expect(() => validateDrafts(a.parse(stdout))).toThrow();
+  });
+});
+
+describe('draftHiddenTests', () => {
+  it('runs the adapter in an examiner room that only sees the snapshot and the task, then destroys it', async () => {
+    const drafts = [draft('t1'), draft('t2')];
+    const mock = new MockExaminerAdapter(drafts);
+    const f = fakeDriver(JSON.stringify({ tests: drafts }));
+    const proxy = fakeProxy();
+    const s = store();
+    writeFileSync(join(s.dirs.hiddenTests, 'old-secret.test.js'), 'existing hidden test');
+    const snap = okSnapshot();
+    const r = await draftHiddenTests({ driver: f.driver, proxy, snapshot: snap, task: 'Add an add(a, b) function', adapter: mock, timeoutMs: 1000 });
+    expect(r.drafts).toEqual(drafts);
+    const create = f.calls.find((c) => c.op === 'create')!.args[0] as RoomCreateOptions;
+    expect(create.role).toBe('examiner');
+    expect(create.egress?.proxyPort).toBe(45002);
+    expect(proxy.issued).toEqual(['examiner']);
+    expect(f.copied.map((c) => c.dest).sort()).toEqual(['/verifact-task', '/workspace']);
+    expect(f.copied.find((c) => c.dest === '/workspace')!.host).toBe(snap.verdict === 'ok' ? snap.snapshot.dir : '');
+    expect(f.copied.find((c) => c.dest === '/verifact-task')!.files).toEqual(['task.md']);
+    expect(f.copied.some((c) => c.host.startsWith(s.root))).toBe(false);
+    expect(f.calls.at(-1)!.op).toBe('destroy');
+    expect(proxy.revoked).toHaveLength(1);
+    // Drafts never touch the host store before approval.
+    expect(readdirSync(s.dirs.hiddenTests)).toEqual(['old-secret.test.js']);
+  });
+
+  it('refuses a snapshot that did not pass the pre-copy gate, before creating any room', async () => {
+    const f = fakeDriver('{}');
+    await expect(
+      draftHiddenTests({
+        driver: f.driver,
+        proxy: fakeProxy(),
+        snapshot: { verdict: 'could_not_check', reason: 'secret', findings: [] },
+        task: 'x',
+        adapter: new MockExaminerAdapter([draft('t1')]),
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow(/pre-copy/i);
+    expect(f.calls).toEqual([]);
+  });
+
+  it.each([
+    ['adapter exits non-zero', { runExit: 1 }, '{"tests":[]}'],
+    ['adapter returns invalid drafts', {}, '{"tests":[{"id":"../x"}]}'],
+  ])('destroys the room and revokes the token when the %s', async (_n, opts, stdout) => {
+    const f = fakeDriver(stdout, opts);
+    const proxy = fakeProxy();
+    await expect(draftHiddenTests({ driver: f.driver, proxy, snapshot: okSnapshot(), task: 'x', adapter: new MockExaminerAdapter([draft('t1')]), timeoutMs: 1000 })).rejects.toThrow();
+    expect(f.calls.at(-1)!.op).toBe('destroy');
+    expect(proxy.revoked).toHaveLength(1);
+  });
+
+  it('revokes the token even when the room cannot be created', async () => {
+    const f = fakeDriver('{}', { failCreate: true });
+    const proxy = fakeProxy();
+    await expect(draftHiddenTests({ driver: f.driver, proxy, snapshot: okSnapshot(), task: 'x', adapter: new MockExaminerAdapter([draft('t1')]), timeoutMs: 1000 })).rejects.toThrow();
+    expect(proxy.revoked).toHaveLength(1);
+  });
+});
+
+describe('Human Approval Gate', () => {
+  const drafts = [draft('t1'), draft('t2')];
+
+  it('rejection commits nothing', () => {
+    const s = store();
+    expect(commitApprovedHiddenTests({ store: s, taskId: 't-001', drafts, decision: { action: 'reject', reason: 'weak tests' } })).toEqual({ status: 'rejected' });
+    expect(readdirSync(s.dirs.hiddenTests)).toEqual([]);
+  });
+
+  it('approve as-is commits files, expected count, and SHA-256 digests that load back verified', () => {
+    const s = store();
+    const r = commitApprovedHiddenTests({ store: s, taskId: 't-001', drafts, decision: { action: 'approve' } });
+    expect(r.status).toBe('committed');
+    if (r.status !== 'committed') throw new Error('unreachable');
+    expect(r.suite).toMatchObject({ taskId: 't-001', decision: 'approve', expectedCount: 2 });
+    expect(r.suite.tests.map((t) => t.sha256)).toEqual(r.suite.tests.map(() => expect.stringMatching(/^[0-9a-f]{64}$/)));
+    expect(r.suite.suiteDigest).toMatch(/^[0-9a-f]{64}$/);
+    const loaded = loadApprovedSuite(s, 't-001');
+    expect(loaded.suite).toEqual(r.suite);
+    expect(loaded.files.get('t1.test.js')!.toString()).toBe(drafts[0]!.content);
+  });
+
+  it('approve with edits commits the user-edited tests, not the drafts', () => {
+    const s = store();
+    const edited = [draft('t1', { content: 'edited by human\n' })];
+    const r = commitApprovedHiddenTests({ store: s, taskId: 't-002', drafts, decision: { action: 'approve_with_edits', tests: edited } });
+    if (r.status !== 'committed') throw new Error('expected commit');
+    expect(r.suite).toMatchObject({ decision: 'approve_with_edits', expectedCount: 1 });
+    expect(loadApprovedSuite(s, 't-002').files.get('t1.test.js')!.toString()).toBe('edited by human\n');
+  });
+
+  it.each([
+    ['missing decision', undefined],
+    ['unknown action', { action: 'auto' }],
+    ['edits that fail validation', { action: 'approve_with_edits', tests: [draft('t1', { filename: '../x.js' })] }],
+  ])('refuses %s', (_n, decision) => {
+    const s = store();
+    expect(() => commitApprovedHiddenTests({ store: s, taskId: 't-003', drafts, decision: decision as never })).toThrow();
+    expect(readdirSync(s.dirs.hiddenTests)).toEqual([]);
+  });
+
+  it('is write-once per task', () => {
+    const s = store();
+    commitApprovedHiddenTests({ store: s, taskId: 't-004', drafts, decision: { action: 'approve' } });
+    expect(() => commitApprovedHiddenTests({ store: s, taskId: 't-004', drafts, decision: { action: 'approve' } })).toThrow(/already/i);
+  });
+
+  it.each([
+    ['an edited hidden test file', (dir: string) => writeFileSync(join(dir, 'files', 't1.test.js'), 'tampered')],
+    ['an edited suite.json', (dir: string) => writeFileSync(join(dir, 'suite.json'), readFileSync(join(dir, 'suite.json'), 'utf8').replace('"expectedCount":2', '"expectedCount":1'))],
+    ['an extra planted file', (dir: string) => writeFileSync(join(dir, 'files', 'planted.test.js'), 'x')],
+  ])('loading fails closed on %s', (_n, tamper) => {
+    const s = store();
+    commitApprovedHiddenTests({ store: s, taskId: 't-005', drafts, decision: { action: 'approve' } });
+    tamper(join(s.dirs.hiddenTests, 't-005'));
+    expect(() => loadApprovedSuite(s, 't-005')).toThrow(/tamper|digest|unexpected/i);
+  });
+
+  it('loading a missing suite fails closed', () => {
+    expect(() => loadApprovedSuite(store(), 't-404')).toThrow();
+    expect(existsSync('never')).toBe(false);
+  });
+});

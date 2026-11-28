@@ -162,10 +162,25 @@ export class HardenedContainerDriver implements RoomDriver {
     args.push(handle.id, ...cmd);
     const r = await this.runner('docker', args, { timeoutMs: opts.timeoutMs, ...(opts.input !== undefined ? { input: opts.input } : {}) });
     if (r.timedOut) {
-      await this.destroy(handle); // the exec'd process would outlive the CLI: kill the whole room
+      // The exec'd process would outlive the CLI: kill the whole room unless the caller cleans up itself.
+      if (!opts.keepOnTimeout) await this.destroy(handle);
       return { exitCode: null, stdout: r.stdout, stderr: r.stderr, timedOut: true };
     }
     return { exitCode: r.code, stdout: r.stdout, stderr: r.stderr, timedOut: false };
+  }
+
+  /**
+   * Stream a host-built tar into the room with `docker cp -a -`, so the archive's uid/gid and modes are
+   * applied by the daemon. This is how the Judge gets root-only and runner_app-owned trees under
+   * `--cap-drop=ALL`, where nothing inside the room can chown.
+   */
+  async copyInTar(handle: RoomHandle, tar: Buffer, roomDest: string): Promise<void> {
+    assertLive(handle);
+    assertSafeRoomPath(roomDest);
+    const args = ['cp', '-a', '-', `${handle.id}:${roomDest}`];
+    assertNoForbiddenDockerArgs(args);
+    const r = await this.runner('docker', args, { timeoutMs: this.timeoutMs, input: tar });
+    if (r.code !== 0) throw new VfError(`docker cp (tar) failed: ${(r.stderr || r.stdout).trim().split('\n')[0]}`);
   }
 
   async copyOut(handle: RoomHandle, roomSrc: string, hostDest: string): Promise<void> {

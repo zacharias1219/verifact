@@ -9,6 +9,8 @@ export interface TarEntry {
   size: number;
   /** Permission bits from the archive (0o755 means executable). */
   mode: number;
+  /** Owner uid recorded in the archive (applied by `docker cp -a`). */
+  uid: number;
 }
 
 const BLOCK = 512;
@@ -48,14 +50,18 @@ export interface TarInput {
   type: 'file' | 'dir';
   mode: number;
   data?: Buffer;
+  /** Owner uid/gid (default 0). Used with `docker cp -a` to set ownership without container capabilities. */
+  uid?: number;
+  gid?: number;
 }
 
 /** Archive in-memory entries in the given order (callers sort for determinism). */
 export function buildTar(items: TarInput[]): Buffer {
   const out: Buffer[] = [];
   for (const it of items) {
-    if (it.type === 'dir') out.push(...entryBlocks(`${it.path}/`, '5', 0o755, Buffer.alloc(0)));
-    else out.push(...entryBlocks(it.path, '0', it.mode, it.data ?? Buffer.alloc(0)));
+    const ids = { uid: it.uid ?? 0, gid: it.gid ?? it.uid ?? 0 };
+    if (it.type === 'dir') out.push(...entryBlocks(`${it.path}/`, '5', it.mode, Buffer.alloc(0), ids));
+    else out.push(...entryBlocks(it.path, '0', it.mode, it.data ?? Buffer.alloc(0), ids));
   }
   out.push(Buffer.alloc(BLOCK * 2, 0));
   return Buffer.concat(out);
@@ -79,7 +85,7 @@ export function unpackTar(buf: Buffer, dest: string): TarEntry[] {
     writeFileSync(target, e.data, { flag: 'wx' });
     if (process.platform !== 'win32' && (e.mode & 0o111) !== 0) chmodSync(target, 0o755);
   }
-  return entries.map(({ path, type, size, mode }) => ({ path, type, size, mode }));
+  return entries.map(({ path, type, size, mode, uid }) => ({ path, type, size, mode, uid }));
 }
 
 /** Parse and validate without touching the filesystem. */
@@ -127,7 +133,7 @@ export function parseTar(buf: Buffer): (TarEntry & { data: Buffer })[] {
       throw new VfError(`tar entries collide: ${path}`);
     }
     seen.set(key, kind);
-    entries.push({ path, type: kind, size: kind === 'dir' ? 0 : size, mode: parseNumber(h.subarray(100, 108)) & 0o777, data });
+    entries.push({ path, type: kind, size: kind === 'dir' ? 0 : size, mode: parseNumber(h.subarray(100, 108)) & 0o777, uid: parseNumber(h.subarray(108, 116)), data });
     if (entries.length > MAX_ENTRIES) throw new VfError('tar archive has too many entries');
   }
   if (!ended) throw new VfError('tar archive is truncated (no end-of-archive marker)');
@@ -194,7 +200,7 @@ function parsePax(data: Buffer): Record<string, string> {
   return out;
 }
 
-function entryBlocks(name: string, type: '0' | '5', mode: number, data: Buffer): Buffer[] {
+function entryBlocks(name: string, type: '0' | '5', mode: number, data: Buffer, ids = { uid: 0, gid: 0 }): Buffer[] {
   const blocks: Buffer[] = [];
   const nameBytes = Buffer.from(name, 'utf8');
   const needsPax = nameBytes.length > 99 || /[^\x20-\x7e]/.test(name);
@@ -202,7 +208,7 @@ function entryBlocks(name: string, type: '0' | '5', mode: number, data: Buffer):
     const body = paxRecord('path', name);
     blocks.push(header('PaxHeader', body.length, 'x', 0o644), pad(body));
   }
-  blocks.push(header(needsPax ? 'longname' : name, data.length, type, mode));
+  blocks.push(header(needsPax ? 'longname' : name, data.length, type, mode, ids.uid, ids.gid));
   if (data.length > 0) blocks.push(pad(data));
   return blocks;
 }
@@ -214,12 +220,12 @@ function paxRecord(key: string, value: string): Buffer {
   return Buffer.from(`${len}${body}`, 'utf8');
 }
 
-function header(name: string, size: number, type: string, mode: number): Buffer {
+function header(name: string, size: number, type: string, mode: number, uid = 0, gid = 0): Buffer {
   const h = Buffer.alloc(BLOCK, 0);
   h.write(name, 0, 100, 'utf8');
   h.write(`${mode.toString(8).padStart(7, '0')}\0`, 100, 'latin1');
-  h.write('0000000\0', 108, 'latin1');
-  h.write('0000000\0', 116, 'latin1');
+  h.write(`${uid.toString(8).padStart(7, '0')}\0`, 108, 'latin1');
+  h.write(`${gid.toString(8).padStart(7, '0')}\0`, 116, 'latin1');
   h.write(`${size.toString(8).padStart(11, '0')}\0`, 124, 'latin1');
   h.write('00000000000\0', 136, 'latin1');
   h.write('        ', 148, 'latin1');

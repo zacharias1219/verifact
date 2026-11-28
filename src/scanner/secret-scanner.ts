@@ -66,8 +66,11 @@ export function shannonEntropy(s: string): number {
 }
 
 /** High-entropy value heuristics: hex needs length >= 32 and entropy >= 3; others length >= 20, entropy >= 4, a digit and a letter. */
+/** Plain public http(s) URL: host and path only, no userinfo (`user:pass@`), query, or fragment. */
+const PLAIN_PUBLIC_URL = /^https?:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?(?:\/[A-Za-z0-9._~%!$&'()*+,;=:-]*)*$/i;
+
 function looksLikeSecret(v: string): boolean {
-  if (PLACEHOLDER.test(v) || MEMBER_EXPR.test(v)) return false;
+  if (PLACEHOLDER.test(v) || MEMBER_EXPR.test(v) || PLAIN_PUBLIC_URL.test(v)) return false;
   if (/^[0-9a-f]+$/i.test(v)) return v.length >= 32 && shannonEntropy(v) >= 3;
   return v.length >= 20 && /\d/.test(v) && /[A-Za-z]/.test(v) && shannonEntropy(v) >= 4;
 }
