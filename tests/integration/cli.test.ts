@@ -56,7 +56,6 @@ describe('vf help and stubs', () => {
   });
 
   it.each([
-    ['prove', 'PR #2'],
     ['run', 'PR #5'],
     ['apply', 'PR #5'],
     ['list', 'PR #5'],
@@ -67,6 +66,40 @@ describe('vf help and stubs', () => {
     expect(await main([cmd], s.ctx)).toBe(2);
     expect(s.text()).toMatch(/not implemented yet/i);
     expect(s.text()).toContain(pr);
+  });
+});
+
+describe('vf prove (fail-closed paths, no Docker needed)', () => {
+  const noDocker: CommandRunner = async (cmd, args, o) =>
+    /docker/i.test(cmd) ? { code: 1, stdout: '', stderr: 'failed to connect to the docker API' } : runCommand(cmd, args, o);
+
+  it('takes no arguments', async () => {
+    const s = makeCtx(process.cwd(), {});
+    expect(await main(['prove', 'extra'], s.ctx)).toBe(1);
+  });
+
+  it('requires vf init first', async () => {
+    const repo = makeGitRepo();
+    const s = makeCtx(repo, aclEnv(), { runner: noDocker });
+    expect(await main(['prove'], s.ctx)).toBe(1);
+    expect(s.text()).toMatch(/vf init/);
+  });
+
+  it('exits 1 with verdict could_not_check and a verifiable signed record when Docker is unreachable', async () => {
+    const repo = makeGitRepo();
+    const env = aclEnv();
+    expect(await main(['init'], makeCtx(repo, env).ctx)).toBe(0);
+    const s = makeCtx(repo, env, { runner: noDocker });
+    expect(await main(['prove'], s.ctx)).toBe(1);
+    expect(s.text()).toMatch(/Verdict: could_not_check/);
+    expect(s.text()).not.toMatch(/Verdict: pass/);
+    const proveId = /Record: (prove-\S+)/.exec(s.text())![1]!;
+    const v = makeCtx(repo, env);
+    expect(await main(['verify', proveId], v.ctx)).toBe(0);
+    const store = resolveHostStore(repo, v.ctx);
+    const rec = JSON.parse(readFileSync(join(store.dirs.records, proveId, 'record.json'), 'utf8'));
+    expect(rec.payload.verdict).toBe('could_not_check');
+    expect(gitStatusIgnored(repo)).toBe('');
   });
 });
 

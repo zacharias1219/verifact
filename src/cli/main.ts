@@ -1,3 +1,4 @@
+import { proveCommand } from '../commands/prove.js';
 import { VfError } from '../errors.js';
 import type { HostContext } from '../store/host-store.js';
 import type { CommandRunner } from '../util/exec.js';
@@ -17,7 +18,6 @@ export interface CliContext extends HostContext {
 
 /** Commands planned in later PR slices; they exit 2 so scripts never mistake them for success. */
 const STUBS: Record<string, { usage: string; summary: string; pr: string }> = {
-  prove: { usage: 'vf prove', summary: 'Run the 7 Step 0 sandbox isolation proofs', pr: 'PR #2' },
   run: { usage: 'vf run "<task>"', summary: 'Run the full verified task loop', pr: 'PR #5' },
   apply: { usage: 'vf apply <task-id>', summary: 'Apply a verified passing patch to the working tree', pr: 'PR #5' },
   list: { usage: 'vf list', summary: 'List task history, risk, verdicts, attempts, and cost', pr: 'PR #5' },
@@ -34,6 +34,7 @@ const HELP = [
   '  vf init               Register this git repo, create its external judge store, signing key, and policy.json',
   '  vf verify <task-id>   Verify the Ed25519 signature and SHA-256 digests of a task record bundle',
   '  vf doctor             Check Node, git, docker, claude, and key sealing readiness',
+  '  vf prove              Run the 7 Step 0 sandbox isolation proofs and write a signed readiness record',
   ...Object.values(STUBS).map((s) => `  ${s.usage.padEnd(21)} ${s.summary} (planned: ${s.pr})`),
   '',
   'Options: -h, --help   -v, --version',
@@ -69,6 +70,9 @@ export async function main(argv: string[], baseCtx: CliContext): Promise<number>
       case 'doctor':
         noArgs(command, rest);
         return await doctorCommand(ctx);
+      case 'prove':
+        noArgs(command, rest);
+        return await proveCommand(ctx);
     }
     const stub = STUBS[command];
     if (stub) {
