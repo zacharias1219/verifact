@@ -15,6 +15,8 @@ describe('policy engine', () => {
         packages: ['registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org'],
       },
       priceUsdPerMTok: { input: 15, output: 75 },
+      secretScanAllowlist: [],
+      riskHighGlobs: [],
     });
     expect(Object.isFrozen(DEFAULT_POLICY)).toBe(true);
     expect(Object.isFrozen(DEFAULT_POLICY.egressAllowlist.model)).toBe(true);
@@ -26,6 +28,23 @@ describe('policy engine', () => {
     expect(p.maxAttempts).toBe(2);
     expect(p.egressAllowlist).toEqual(DEFAULT_POLICY.egressAllowlist);
     expect(p.priceUsdPerMTok).toEqual(DEFAULT_POLICY.priceUsdPerMTok);
+  });
+
+  it('accepts secret-scan allowlist digests and High-risk globs (PR #3)', () => {
+    const p = parsePolicy(JSON.stringify({ ...DEFAULT_POLICY, secretScanAllowlist: ['A'.repeat(64)], riskHighGlobs: ['src/feature/**', '*.graphql'] }));
+    expect(p.secretScanAllowlist).toEqual(['a'.repeat(64)]);
+    expect(p.riskHighGlobs).toEqual(['src/feature/**', '*.graphql']);
+  });
+
+  it.each([
+    ['non-digest allowlist entry', { secretScanAllowlist: ['sk-ant-whatever'] }],
+    ['allowlist not an array', { secretScanAllowlist: 'x' }],
+    ['glob not an array', { riskHighGlobs: 'src/**' }],
+    ['glob with traversal', { riskHighGlobs: ['../**'] }],
+    ['empty glob', { riskHighGlobs: [''] }],
+    ['glob with backslash', { riskHighGlobs: ['src\\**'] }],
+  ])('fails closed on %s', (_n, patch) => {
+    expect(() => parsePolicy(JSON.stringify({ ...DEFAULT_POLICY, ...patch }))).toThrow(/policy/i);
   });
 
   it('accepts a custom allowlist and normalizes host case', () => {

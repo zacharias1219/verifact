@@ -9,6 +9,7 @@ import type { Policy } from '../policy/policy.js';
 import { startCredentialProxy } from '../proxy/credential-proxy.js';
 import type { CredentialProxy } from '../proxy/credential-proxy.js';
 import { HardenedContainerDriver } from '../rooms/hardened-container-driver.js';
+import { PREP_IMAGES } from '../rooms/images.js';
 import type { RoomCreateOptions, RoomHandle, RoomRole } from '../rooms/types.js';
 import type { HostStorePaths } from '../store/host-store.js';
 import type { CommandRunner } from '../util/exec.js';
@@ -25,7 +26,7 @@ export interface ProofDefinition<E = unknown> {
   run(env: E): Promise<ProofOutcome>;
 }
 
-export const STEP0_IMAGES = { node: 'node:22-alpine', python: 'python:3.12-alpine' } as const;
+export const STEP0_IMAGES = PREP_IMAGES;
 
 interface MockUpstream {
   server: Server;
