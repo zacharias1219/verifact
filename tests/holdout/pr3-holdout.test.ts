@@ -238,7 +238,7 @@ describe('holdout PR3: secret scanner', () => {
     ['bare token', () => `token=${rnd(24)}`],
     ['bare api_key', () => `api_key = '${rnd(24)}'`],
     ['camelCase apiKey', () => `const apiKey = "${rnd(28)}";`],
-    ['password with symbols', () => `password: "${rnd(8)}#${rnd(6)}$${rnd(6)}!${rnd(4)}"`],
+    ['password with symbols', () => { const v = rnd(24); return `password: "${v.slice(0, 8)}#${v.slice(8, 14)}$${v.slice(14, 20)}!${v.slice(20)}"`; }],
   ])('high-entropy assignment %s is a finding', (_l, line) => {
     expect(scan({ 'src/settings.py': `${line()}\n` }).findings.some((f) => f.ruleId === 'high-entropy-assignment')).toBe(true);
   });
@@ -647,8 +647,8 @@ describe('holdout PR3 re-audit: strike 1 fixes under new attacks', () => {
   it.each([
     ['PASSWORD (upper, bare)', () => `PASSWORD: ${rnd(24)}`],
     ['secretKey', () => `secretKey = "${rnd(30)}"`],
-    ['YAML token', () => `  token: "${rnd(8)}!${rnd(8)}@${rnd(8)}"`],
-    ['quoted key name', () => `"password": "${rnd(10)}$${rnd(10)}"`],
+    ['YAML token', () => { const v = rnd(24); return `  token: "${v.slice(0, 8)}!${v.slice(8, 16)}@${v.slice(16)}"`; }],
+    ['quoted key name', () => { const v = rnd(20); return `"password": "${v.slice(0, 10)}$${v.slice(10)}"`; }],
     ['value with trailing semicolon', () => `const token = "${rnd(28)}";`],
   ])('new assignment form %s is a finding and never echoed', (_l, line) => {
     const l = line();
