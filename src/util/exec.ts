@@ -22,6 +22,8 @@ export interface ExecResult {
   code: number | null;
   stdout: string;
   stderr: string;
+  /** Set when the process was killed for exceeding `timeoutMs`. */
+  timedOut?: boolean;
 }
 
 export interface ExecOptions {
@@ -107,7 +109,7 @@ export const runCommand: CommandRunner = async (cmd, args, opts = {}) => {
     };
     const timer = setTimeout(() => {
       child.kill();
-      finish({ code: null, stdout, stderr: `${stderr}\ntimed out after ${opts.timeoutMs}ms` });
+      finish({ code: null, stdout, stderr: `${stderr}\ntimed out after ${opts.timeoutMs}ms`, timedOut: true });
     }, opts.timeoutMs ?? 60_000);
     child.stdout.setEncoding('utf8').on('data', (d: string) => (stdout += d));
     child.stderr.setEncoding('utf8').on('data', (d: string) => (stderr += d));

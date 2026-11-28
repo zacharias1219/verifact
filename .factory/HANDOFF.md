@@ -1,30 +1,27 @@
 # Rolling Handoff - verifact
-- Last Merged PR: None (PR #1 open; QA round 2 defects A and B fixed, awaiting QA final verification)
-- Current Branch / Active PR: `feat/pr1-scaffold-host-store-signer` (PR #1: Scaffold, Host Judge Store, Policy Engine & Ed25519 DPAPI/Keychain Signer)
+- Last Merged PR: PR #1 (scaffold, host judge store, policy, Ed25519 DPAPI/Keychain signer) at `4a56c5c`
+- Current Branch / Active PR: `feat/pr2-rooms-proxy-step0-prove` (PR #2: Room drivers, credential proxy, `vf prove`)
 
-## Delivered in PR #1
-- Scaffold: Node >=22 ESM TypeScript, Vitest, ESLint flat config, `tsc` typecheck/build, CI matrix (windows-latest + macos-latest x Node 22/24), `.env.example`, `bin/vf.ts`.
-- `src/store/host-store.ts`: base dir `%LOCALAPPDATA%\VeriFact` / `~/Library/Application Support/VeriFact` / absolute `VERIFACT_HOME` (rejected inside any git tree); `<repo-id>` = `<slug>-<sha256(realpath).slice(0,12)>`; fail closed if any store path is lexically or realpath (symlink/junction) inside the repo.
-- `src/policy/policy.ts`: frozen defaults (maxAttempts 3, builderTimeoutSec 600, judgeTimeoutSec 300, spendCapUsd 2.5, staleCheckThreshold 20); strict parser.
-- `src/crypto/signer.ts` + `key-seal.ts`: Ed25519; sealing modes dpapi, keychain, acl; temp file, owner lockdown, atomic rename; no mode downgrade; no silent key rotation.
-- `src/crypto/canonical-json.ts` + `src/records/record-bundle.ts`: canonical JSON (rejects sparse arrays), write-once `records/<task-id>/record.json` + `record.sig`, full verify.
-- CLI: `vf init`, `vf verify <task-id>`, `vf doctor`; stubs `prove` (PR #2), `run|apply|list|inspect` (PR #5), `attacks` (PR #6) exit 2.
+## Delivered in PR #2
+- `src/rooms/types.ts`: 5-method `RoomDriver` (create, copyIn, run, copyOut, destroy); roles examiner/prep/builder/judge; env allowlist (no keys, tokens, proxy, or SSH vars from callers).
+- `src/rooms/transfer.ts`: room paths absolute POSIX without `..`; host sources and copied-out trees rejected (copy deleted) on any symlink, junction, or special file; copyOut needs a fresh host path.
+- `src/rooms/hardened-container-driver.ts`: all docker calls via PR #1 `runCommand`; `--cap-drop=ALL --security-opt=no-new-privileges --pids-limit=256 --memory=2g`, final arg guard rejects mounts, host namespaces, privilege, ports, SSH_AUTH_SOCK. Judge `--network=none`, no egress allowed. Egress rooms: per-room `--internal` network + secret-free relay container (`vf-egress:3128`) whose only target is the host proxy; session token only. Cleanup on failure and on run timeout.
+- `src/rooms/sbx-driver.ts`: same contract over `sbx` (no PATH, no `--clone`, `--skills off`, judge `--deny-network`); pre-flight requires `ssh.agentForwardingEnabled false` and a locked-down baseline; policy snapshot/allow/remove/verify with try/finally + SIGINT/SIGTERM. Unverified: sbx not installed; fake CLI tests only.
+- `src/proxy/credential-proxy.ts`: loopback-only relay, 256-bit per-room tokens (never for judge). Builder/examiner: model relay with host-injected credential, auth headers stripped. Prep: CONNECT :443 to package allowlist only. Rejects raw IPs, localhost, non-allowlisted hosts, private/loopback/link-local/metadata resolutions (all addresses checked, pinned). Usage metered from JSON and SSE; unmeterable success or spend over `spendCapUsd` = 402 from then on.
+- `src/policy/policy.ts`: new optional fields `egressAllowlist` {model, packages} and `priceUsdPerMTok` (default 15/75, a deliberately high estimate; set real list prices).
+- `vf prove` (`src/commands/prove.ts`, `step0-proofs.ts`): 7 proofs; verdict `pass` only if all pass, else `could_not_check` + exit 1 (Docker unreachable or non-Linux engine = nothing runs). Always writes signed `records/<prove-id>/record.json` + `record.sig` + `proofs.json` and self-verifies. P3 uses a host-local mock model endpoint and a random canary key (no real key, no spend).
 
-## QA Round 2 Fixes (each strike 1 of its own defect)
-- Defect A (planted `<repo>\git.exe` ran): `src/util/exec.ts` resolves every command to an absolute file using only absolute PATH entries outside the cwd/target repo git tree (empty, `.`, relative segments ignored; not found = fail closed). Children run with cwd = trusted `os.tmpdir()` and `NoDefaultCurrentDirectoryInExePath=1`. `.cmd` shims run via System32 `cmd.exe` with shell-safe args only. CLI marks `ctx.cwd` untrusted for every call.
-- Defect B (extra SYSTEM/Administrators/LogonSession ACEs): Windows lockdown sets a protected single-ACE DACL (owner SID, FullControl) via .NET `FileSecurity`, then reads it back with `icacls /save` and fails closed unless SDDL is exactly `D:P..(A;;FA;;;<owner token>)`. The owner token is rendered by .NET for the owner SID, so well-known aliases match (CI runner user is RID 500, shown as `LA`).
-- Repro-first: QA holdout tests failed locally before the fix (`spawn UNKNOWN`; 3 ACEs vs 1); added own red tests in `tests/unit/exec.test.ts` and `key-seal.test.ts`.
-
-## Passing Checks (Windows 11, Node 25.9.0 local, 2026-11-28)
-- `npm run lint` -> 0 problems; `npm run typecheck` -> 0 errors; `npm run build` -> OK
-- `npm test` -> 10 files, 271 passed, 3 skipped (macOS-only); includes QA holdout 113 tests
-- Live: planted `git/docker/claude/whoami/icacls/powershell.exe` in repo, flag unset: `vf init` (acl + dpapi) exit 0, `vf doctor` uses real git; no-inherit store key DACL = owner `(F)` only
-- `vf doctor` local: all PASS except docker (Docker Desktop engine not running on this PC) -> exit 1
+## Passing Checks (Windows 11, Node 25.9.0, Docker Desktop 29.9.3 linux, 2026-11-28)
+- `npm run lint` 0 problems; `npm run typecheck` 0 errors; `npm run build` OK
+- `npm test` -> 14 files passed, 1 skipped; 417 passed, 4 skipped (3 macOS-only, 1 opt-in live)
+- `VF_LIVE_DOCKER=1 npx vitest run tests/integration/prove-live.test.ts` -> 1 passed (7/7 proofs, no leftover containers or networks)
+- Built CLI: `vf init` (dpapi) + `vf prove` -> 7/7 pass, exit 0, ~38 s; `vf verify <prove-id>` exit 0; one flipped byte in record.json -> exit 1
 
 ## Known Gaps / Notes for QA
-- macOS Keychain path is unit-tested with a mocked `security` CLI only: unverified on Mac awaiting Step 0 proof. macOS CI uses acl mode (CI=true).
-- Unlisted files in a record folder are ignored by verify; PR #5 must list `proof.md`/`proof.html` as signed artifacts.
-- Linux is unsupported: requires explicit `VERIFACT_HOME` and `VERIFACT_KEY_MODE=acl`.
+- CI cannot run live proofs (Windows runners use Windows containers, macOS runners have no Docker); run the live test locally.
+- QA holdout `vf('prove')` stub assertion changed to `vf('run')` (prove is no longer a stub).
+- Real `ANTHROPIC_API_KEY` wiring into the proxy lands with the controller in PR #5.
+- macOS Keychain path still mocked only; Linux unsupported.
 
 ## Next Slice
-- PR #2 `feat/pr2-rooms-proxy-step0-prove` after PR #1 passes QA and merges.
+- PR #3 `feat/pr3-scanner-risk-offline-deps` after PR #2 passes QA and merges.

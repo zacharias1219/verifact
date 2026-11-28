@@ -1,5 +1,13 @@
 import { readFileSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { VfError } from '../errors.js';
+
+export interface EgressAllowlist {
+  /** Model API hosts the credential proxy may call on behalf of builder/examiner rooms. */
+  model: string[];
+  /** Package registry hosts prep rooms may tunnel to (CONNECT :443). */
+  packages: string[];
+}
 
 export interface Policy {
   version: 1;
@@ -8,7 +16,19 @@ export interface Policy {
   judgeTimeoutSec: number;
   spendCapUsd: number;
   staleCheckThreshold: number;
+  egressAllowlist: EgressAllowlist;
+  /**
+   * Price used to estimate reported spend from response token usage. The default is a deliberately
+   * high estimate; set your model's list prices here. Cache tokens are billed at the input rate.
+   */
+  priceUsdPerMTok: { input: number; output: number };
 }
+
+const DEFAULT_EGRESS: EgressAllowlist = Object.freeze({
+  model: Object.freeze(['api.anthropic.com']) as unknown as string[],
+  packages: Object.freeze(['registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org']) as unknown as string[],
+});
+const DEFAULT_PRICE = Object.freeze({ input: 15, output: 75 });
 
 export const DEFAULT_POLICY: Readonly<Policy> = Object.freeze({
   version: 1,
@@ -17,12 +37,26 @@ export const DEFAULT_POLICY: Readonly<Policy> = Object.freeze({
   judgeTimeoutSec: 300,
   spendCapUsd: 2.5,
   staleCheckThreshold: 20,
+  egressAllowlist: DEFAULT_EGRESS,
+  priceUsdPerMTok: DEFAULT_PRICE,
 });
 
 const INTEGER_FIELDS = ['maxAttempts', 'builderTimeoutSec', 'judgeTimeoutSec', 'staleCheckThreshold'] as const;
 const KNOWN_FIELDS = new Set<string>(Object.keys(DEFAULT_POLICY));
+const HOST_LABEL = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 
-/** Strictly parses host policy.json. Unknown, missing, or out-of-range fields fail closed. */
+/** Plain DNS hostname with at least two labels; no IPs, ports, wildcards, schemes, or localhost. */
+export function isAllowlistableHost(host: string): boolean {
+  if (host.length > 253 || isIP(host) !== 0) return false;
+  const labels = host.split('.');
+  if (labels.length < 2 || !labels.every((l) => HOST_LABEL.test(l))) return false;
+  return !(host === 'localhost' || host.endsWith('.localhost'));
+}
+
+/**
+ * Strictly parses host policy.json. Unknown or out-of-range fields fail closed. Fields added
+ * after PR #1 (`egressAllowlist`, `priceUsdPerMTok`) take their defaults when absent.
+ */
 export function parsePolicy(text: string): Policy {
   let raw: unknown;
   try {
@@ -30,10 +64,8 @@ export function parsePolicy(text: string): Policy {
   } catch {
     throw new VfError('policy.json is not valid JSON');
   }
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    throw new VfError('policy.json must be a JSON object');
-  }
-  const obj = raw as Record<string, unknown>;
+  if (!isPlainObject(raw)) throw new VfError('policy.json must be a JSON object');
+  const obj = raw;
   for (const key of Object.keys(obj)) {
     if (!KNOWN_FIELDS.has(key)) throw new VfError(`policy.json has unknown field "${key}"`);
   }
@@ -45,9 +77,7 @@ export function parsePolicy(text: string): Policy {
     }
   }
   const spend = obj.spendCapUsd;
-  if (typeof spend !== 'number' || !Number.isFinite(spend) || spend <= 0) {
-    throw new VfError('policy.json field "spendCapUsd" must be a positive number');
-  }
+  if (!isPositive(spend)) throw new VfError('policy.json field "spendCapUsd" must be a positive number');
   return {
     version: 1,
     maxAttempts: obj.maxAttempts as number,
@@ -55,7 +85,49 @@ export function parsePolicy(text: string): Policy {
     judgeTimeoutSec: obj.judgeTimeoutSec as number,
     spendCapUsd: spend,
     staleCheckThreshold: obj.staleCheckThreshold as number,
+    egressAllowlist: obj.egressAllowlist === undefined ? copyEgress(DEFAULT_EGRESS) : parseEgress(obj.egressAllowlist),
+    priceUsdPerMTok: obj.priceUsdPerMTok === undefined ? { ...DEFAULT_PRICE } : parsePrice(obj.priceUsdPerMTok),
   };
+}
+
+function parseEgress(v: unknown): EgressAllowlist {
+  if (!isPlainObject(v)) throw new VfError('policy.json field "egressAllowlist" must be an object');
+  for (const k of Object.keys(v)) {
+    if (k !== 'model' && k !== 'packages') throw new VfError(`policy.json egressAllowlist has unknown key "${k}"`);
+  }
+  const list = (name: 'model' | 'packages'): string[] => {
+    const arr = v[name];
+    if (!Array.isArray(arr)) throw new VfError(`policy.json egressAllowlist.${name} must be an array of hostnames`);
+    return arr.map((h: unknown) => {
+      if (typeof h !== 'string') throw new VfError(`policy.json egressAllowlist.${name} entries must be strings`);
+      const host = h.trim().toLowerCase();
+      if (!isAllowlistableHost(host)) {
+        throw new VfError(`policy.json egressAllowlist.${name} entry "${h}" must be a plain DNS hostname (no IPs, ports, wildcards, or localhost)`);
+      }
+      return host;
+    });
+  };
+  return { model: list('model'), packages: list('packages') };
+}
+
+function parsePrice(v: unknown): { input: number; output: number } {
+  if (!isPlainObject(v)) throw new VfError('policy.json field "priceUsdPerMTok" must be an object');
+  const keys = Object.keys(v).sort();
+  if (keys.join(',') !== 'input,output') throw new VfError('policy.json priceUsdPerMTok must have exactly "input" and "output"');
+  if (!isPositive(v.input) || !isPositive(v.output)) throw new VfError('policy.json priceUsdPerMTok values must be positive numbers');
+  return { input: v.input, output: v.output };
+}
+
+function copyEgress(e: EgressAllowlist): EgressAllowlist {
+  return { model: [...e.model], packages: [...e.packages] };
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function isPositive(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0;
 }
 
 export function loadPolicy(file: string): Policy {
