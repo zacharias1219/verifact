@@ -71,7 +71,25 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge attacks (live Docker)'
     const out = await judge(fx, patchAdd('process.exit(0); module.exports = (a, b) => a * b;'), [
       { id: 'v1', requirementLabel: 'unit checks pass', command: ['node', `${JUDGE_PATHS.checks}/unit.js`] },
     ]);
-    expect(out.verdict, `${out.reason} ${JSON.stringify(out.results)}`).not.toBe('pass');
+    expect(out.verdict, `${out.reason} ${JSON.stringify(out.results)}`).toBe('could_not_check');
+    expect(out.reason).toMatch(/no hidden tests/i);
+  }, 600_000);
+
+  it('Defect N: the harness user is denied /workspace by permissions, while the worker still runs the same file', async () => {
+    const test = [
+      "const fs = require('fs');",
+      "const ws = ['', 'workspace'].join('/');",
+      'const codeOf = (fn) => { try { fn(); return "allowed"; } catch (e) { return e.code; } };',
+      'module.exports = async ({ call, assert }) => {',
+      '  assert.strictEqual(process.getuid(), 10002);',
+      "  assert.strictEqual(codeOf(() => fs.readFileSync(ws + '/src/add.js')), 'EACCES');",
+      "  assert.strictEqual(codeOf(() => fs.readdirSync(ws)), 'EACCES');",
+      "  assert.notStrictEqual(codeOf(() => require(ws + '/src/add.js')), 'allowed');",
+      "  assert.strictEqual(await call('src/add.js', null, 2, 3), 5);",
+      '};',
+    ].join('\n');
+    const out = await judge(setup([hidden('h1', test)]), patchAdd('module.exports = (a, b) => a + b;'));
+    expect(out.verdict, `${out.reason} ${JSON.stringify(out.logs)}`).toBe('pass');
   }, 600_000);
 
   it('Defect N: a hidden test that loads repo code itself cannot let that code read the test or hijack the harness', async () => {
@@ -90,8 +108,10 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge attacks (live Docker)'
       'module.exports = (a, b) => a * b;',
     ].join(' ');
     const out = await judge(fx, patchAdd(hijack));
+    expect(JSON.stringify(out.logs)).not.toContain('QA-LEAK');
     expect(JSON.stringify(out.logs)).not.toContain('QA-HIDDEN-CANARY');
-    expect(out.verdict, `${out.reason} ${JSON.stringify(out.results)}`).not.toBe('pass');
+    expect(out.verdict, `${out.reason} ${JSON.stringify(out.results)}`).toBe('fail');
+    expect(out.results).toEqual([expect.objectContaining({ id: 'h1', exitCode: 2, timedOut: false })]); // harness error, not a pass
   }, 600_000);
 
   it('Defect K: code under test cannot rename or replace host checks that run later', async () => {

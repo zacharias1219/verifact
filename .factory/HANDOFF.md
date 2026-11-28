@@ -10,12 +10,12 @@
 
 ## QA Fixes (strike 1 each, live repros red first in `tests/integration/judge-attacks-live.test.ts`)
 - Round 1: I, J (out-of-process harness), K (root-owned trees outside /workspace), L (capability URLs), flaky pr3 test.
-- Round 2: M (visible-only forged exit code returned `pass`, now `could_not_check`); N (hidden test loading repo code leaked the canary and was hijacked, now EACCES and `fail`; defence-in-depth captures; draft check).
+- Round 2: M (visible-only forged exit code returned `pass`, now `could_not_check`); N (hidden test loading repo code leaked its source and recorded exit 0; now `fail`, harness user gets EACCES on /workspace; defence-in-depth captures; draft check).
 
 ## Passing Checks (Windows 11, Node 25.9.0, Docker Desktop 29.9.3 linux, 2026-11-29)
-- `npm run lint` 0 problems; `npm run typecheck` 0 errors; `npm run build` OK; `npm test` 1200 passed, 13 skipped
-- `VF_LIVE_DOCKER=1 npx vitest run` -> 1210 passed, 3 skipped (macOS-only); 0 leftover containers/networks
-- One unreproduced miss of `harness-runtime` "times out a test that never settles" during an earlier loaded live run (0/10 isolated, 0/12 under a concurrent live run); its assertion now prints the outcome.
+- `npm run lint` 0 problems; `npm run typecheck` 0 errors; `npm run build` OK; `npm test` 1201 passed, 14 skipped
+- `VF_LIVE_DOCKER=1 npx vitest run` -> 1212 passed, 3 skipped (macOS-only), 3 of 3 final runs; 0 leftover containers/networks
+- Intermittent under load before the last fix: "times out a test that never settles" failed in 3 loaded runs; `pairHarness` returned before a killed harness exited (deterministic red test, fixed). The link to those failures (cwd still held during cleanup) is likely, not proven. `record-bundle` byte-flip loop hit its 30 s limit once on a loaded host.
 
 ## Known Gaps / Deferred (PR #5)
 - Until visible checks run through the harness/worker, a forged visible check (code exiting 0 early) can hide a real visible failure when hidden tests pass. Visible-only (Low-risk) runs are `could_not_check` until then.

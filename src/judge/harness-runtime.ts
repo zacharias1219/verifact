@@ -191,7 +191,15 @@ export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; to
   o.worker.kill();
   if (timedOut) o.harness.kill();
   const harnessExit = timedOut ? null : await o.harness.exited;
-  await Promise.race([o.worker.exited, new Promise((r) => setTimeout(r, 2000))]);
+  // Bounded wait for both killed processes, so none outlives the result (or keeps holding its cwd).
+  let grace: NodeJS.Timeout | undefined;
+  await Promise.race([
+    Promise.all([o.worker.exited, o.harness.exited]),
+    new Promise((r) => {
+      grace = setTimeout(r, 2000);
+    }),
+  ]);
+  clearTimeout(grace);
 
   const base = { harnessExit, harnessStderr: harnessStderr.slice(-4000), workerStderr: workerStderr.slice(-4000) };
   if (timedOut) return { status: 'timeout', assertions: 0, ...base };

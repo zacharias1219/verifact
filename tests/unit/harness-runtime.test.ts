@@ -2,8 +2,10 @@ import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import { HARNESS_SOURCE, WORKER_SOURCE, childLike, pairHarness } from '../../src/judge/harness-runtime.js';
+import type { ChildLike } from '../../src/judge/harness-runtime.js';
 import { cleanupTempDirs, makeTempDir } from '../helpers.js';
 
 /**
@@ -98,6 +100,22 @@ describe('harness runtime (host processes)', () => {
   it('times out a test that never settles', async () => {
     const r = await run('module.exports = () => new Promise(() => {});', ADD_TEST, { timeoutMs: 1500 });
     expect(r.status, JSON.stringify(r)).toBe('timeout');
+  });
+
+  it('waits for a killed harness to exit before returning a timeout (no process outlives the result)', async () => {
+    // A harness that takes 200 ms to die after kill(), like a loaded Windows host.
+    const slow = (delayMs: number) => {
+      let settle: (code: number | null) => void = () => undefined;
+      const state = { exited: false };
+      const exited = new Promise<number | null>((r) => (settle = r));
+      const child: ChildLike = { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill: () => void setTimeout(() => ((state.exited = true), settle(null)), delayMs), exited };
+      return { child, state };
+    };
+    const harness = slow(200);
+    const worker = slow(0);
+    const r = await pairHarness({ harness: harness.child, worker: worker.child, token: randomBytes(32).toString('hex'), timeoutMs: 50 });
+    expect(r.status).toBe('timeout');
+    expect(harness.state.exited).toBe(true);
   });
 
   it('console output from code under test does not break the protocol', async () => {
