@@ -10,7 +10,15 @@ import { cleanupTempDirs, makeTempDir } from '../helpers.js';
 afterEach(cleanupTempDirs);
 
 const ALNUM = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
-const rand = (n: number) => `${Array.from(randomBytes(n), (b) => ALNUM[b % ALNUM.length]).join('')}7Q`;
+/** n distinct characters plus a forced digit: entropy is always log2(n + 1) or more. */
+const rand = (n: number) => {
+  const pool = [...ALNUM];
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = randomBytes(1)[0]! % (i + 1);
+    [pool[i], pool[j]] = [pool[j]!, pool[i]!];
+  }
+  return `${pool.slice(0, n).join('')}7`;
+};
 const scan = (text: string) => {
   const d = makeTempDir();
   writeFileSync(join(d, 'cfg.py'), text);
@@ -34,6 +42,15 @@ describe('high-entropy assignment URL exemption', () => {
     (s: string) => `secret = "https://${s}.example.com"`.replace('https://', 'https://user@'),
   ])('still flags credentialed or token-carrying URLs: %s', (fmt) => {
     expect(scan(`${fmt(rand(30))}\n`)).toContain('high-entropy-assignment');
+  });
+
+  // QA PR #4 defect L: capability URLs carry the secret in a path segment.
+  it.each([
+    ['Slack webhook', () => `webhook_secret = "https://hooks.slack.com/services/T${rand(8).toUpperCase()}/B${rand(10).toUpperCase()}/${rand(24)}"`],
+    ['Discord webhook', () => `webhook_token = "https://discord.com/api/webhooks/${rand(18).replace(/\D/g, '1')}1234567/${rand(40)}-${rand(20)}"`],
+    ['Telegram bot', () => `bot_token_url = "https://api.telegram.org/bot${'7'.repeat(3)}${rand(6).replace(/\D/g, '4')}12:AA${rand(33)}/sendMessage"`],
+  ])('still flags a %s URL with the secret in its path', (_n, make) => {
+    expect(scan(`${make()}\n`)).toContain('high-entropy-assignment');
   });
 
   it('still flags non-URL secrets', () => {

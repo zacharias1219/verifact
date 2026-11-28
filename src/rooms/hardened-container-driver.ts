@@ -1,6 +1,10 @@
+import type { ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { VfError } from '../errors.js';
+import { childLike } from '../judge/harness-runtime.js';
+import type { ChildLike } from '../judge/harness-runtime.js';
 import type { CommandRunner, ExecResult } from '../util/exec.js';
+import { spawnTrusted } from '../util/exec.js';
 import { assertFreshHostDest, assertSafeCopiedTree, assertSafeHostSource, assertSafeRoomPath } from './transfer.js';
 import { assertLive, validateRoomEnv } from './types.js';
 import type { RoomCreateOptions, RoomDriver, RoomExecResult, RoomHandle, RoomRunOptions } from './types.js';
@@ -67,17 +71,21 @@ export interface HardenedContainerDriverOptions {
   labels?: Record<string, string>;
   /** Timeout for docker management calls. */
   dockerTimeoutMs?: number;
+  /** Streaming spawn for `spawnExec` (default: PR #1 trusted `spawnTrusted`). */
+  spawner?: (cmd: string, args: string[]) => ChildProcess;
 }
 
 /** Option A: hardened Docker containers, zero bind mounts, `docker cp` transfers only. */
 export class HardenedContainerDriver implements RoomDriver {
   readonly kind = 'container' as const;
   private readonly runner: CommandRunner;
+  private readonly spawner: (cmd: string, args: string[]) => ChildProcess;
   private readonly labels: string[];
   private readonly timeoutMs: number;
 
   constructor(opts: HardenedContainerDriverOptions) {
     this.runner = opts.runner;
+    this.spawner = opts.spawner ?? ((cmd, args) => spawnTrusted(cmd, args));
     this.timeoutMs = opts.dockerTimeoutMs ?? 120_000;
     this.labels = ['--label', 'verifact.managed=true'];
     for (const [k, v] of Object.entries(opts.labels ?? {})) {
@@ -167,6 +175,23 @@ export class HardenedContainerDriver implements RoomDriver {
       return { exitCode: null, stdout: r.stdout, stderr: r.stderr, timedOut: true };
     }
     return { exitCode: r.code, stdout: r.stdout, stderr: r.stderr, timedOut: false };
+  }
+
+  /**
+   * Long-lived `docker exec -i` with live stdio, for host-brokered pipes between two room processes
+   * (the Judge's hidden-test harness and its runner_app worker). The caller must clean up the process.
+   */
+  spawnExec(handle: RoomHandle, cmd: string[], opts: { user: string; workdir?: string }): ChildLike {
+    assertLive(handle);
+    if (cmd.length === 0) throw new VfError('room command is empty');
+    if (!USER_RE.test(opts.user)) throw new VfError(`invalid room user "${opts.user}"`);
+    const args = ['exec', '-i', '-u', opts.user];
+    if (opts.workdir !== undefined) {
+      assertSafeRoomPath(opts.workdir);
+      args.push('-w', opts.workdir);
+    }
+    args.push(handle.id, ...cmd);
+    return childLike(this.spawner('docker', args));
   }
 
   /**

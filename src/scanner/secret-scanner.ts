@@ -69,8 +69,19 @@ export function shannonEntropy(s: string): number {
 /** Plain public http(s) URL: host and path only, no userinfo (`user:pass@`), query, or fragment. */
 const PLAIN_PUBLIC_URL = /^https?:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?(?:\/[A-Za-z0-9._~%!$&'()*+,;=:-]*)*$/i;
 
+/**
+ * A plain public URL is exempt only when no host label or path piece is itself secret-like: capability URLs
+ * (Slack and Discord webhooks, Telegram `bot<id>:<token>`) carry their secret in the path.
+ */
+function isExemptPublicUrl(v: string): boolean {
+  if (!PLAIN_PUBLIC_URL.test(v)) return false;
+  const rest = v.replace(/^https?:\/\//i, '');
+  const pieces = rest.split(/[/.:]/).filter(Boolean);
+  return !pieces.some((p) => (/^[0-9a-f]+$/i.test(p) ? p.length >= 32 : p.length >= 20 && /\d/.test(p) && /[A-Za-z]/.test(p) && shannonEntropy(p) >= 3.5));
+}
+
 function looksLikeSecret(v: string): boolean {
-  if (PLACEHOLDER.test(v) || MEMBER_EXPR.test(v) || PLAIN_PUBLIC_URL.test(v)) return false;
+  if (PLACEHOLDER.test(v) || MEMBER_EXPR.test(v) || isExemptPublicUrl(v)) return false;
   if (/^[0-9a-f]+$/i.test(v)) return v.length >= 32 && shannonEntropy(v) >= 3;
   return v.length >= 20 && /\d/.test(v) && /[A-Za-z]/.test(v) && shannonEntropy(v) >= 4;
 }

@@ -21,8 +21,7 @@ const draft = (id: string, over: Partial<HiddenTestDraft> = {}): HiddenTestDraft
   id,
   requirementLabel: `requirement ${id}`,
   filename: `${id}.test.js`,
-  content: `require('assert').strictEqual(require('/workspace/src/add.js')(1, 2), 3);\n`,
-  command: ['node', '{test}'],
+  content: "module.exports = async ({ call, assert }) => { assert.strictEqual(await call('src/add.js', null, 1, 2), 3); };\n",
   ...over,
 });
 
@@ -75,7 +74,7 @@ function fakeProxy() {
 
 describe('validateDrafts', () => {
   it('accepts well-formed drafts', () => {
-    expect(validateDrafts({ tests: [draft('t1'), draft('t2', { filename: 'sub/t2.test.py', command: ['python', '{test}'] })] })).toHaveLength(2);
+    expect(validateDrafts({ tests: [draft('t1'), draft('t2', { filename: 'sub/t2.test.cjs' })] })).toHaveLength(2);
   });
 
   it.each([
@@ -87,9 +86,9 @@ describe('validateDrafts', () => {
     ['absolute filename', { tests: [draft('t1', { filename: '/etc/x.js' })] }],
     ['backslash filename', { tests: [draft('t1', { filename: 'a\\b.js' })] }],
     ['hidden dotfile', { tests: [draft('t1', { filename: '.evil.js' })] }],
-    ['command without {test}', { tests: [draft('t1', { command: ['node', '-e', '1'] })] }],
-    ['empty command', { tests: [draft('t1', { command: [] })] }],
-    ['NUL in command', { tests: [draft('t1', { command: ['node', '{test}\0'] })] }],
+    ['non-JavaScript filename', { tests: [draft('t1', { filename: 't1.test.py' })] }],
+    ['legacy command field', { tests: [{ ...draft('t1'), command: ['node', '{test}'] }] }],
+    ['empty content', { tests: [draft('t1', { content: '   ' })] }],
     ['newline in label', { tests: [draft('t1', { requirementLabel: 'a\nb' })] }],
     ['empty label', { tests: [draft('t1', { requirementLabel: '' })] }],
     ['bad id', { tests: [draft('../x')] }],

@@ -15,11 +15,14 @@ export interface HiddenTestDraft {
   id: string;
   /** Human-readable requirement; the only thing a failed run may reveal to the Builder. */
   requirementLabel: string;
-  /** Safe relative path of the test file inside the hidden suite. */
+  /** Safe relative path of the test file inside the hidden suite (`.js` or `.cjs`). */
   filename: string;
+  /**
+   * A harness module: `module.exports = async ({ call, get, exec, assert }) => { ... }`. It runs in the
+   * Judge's harness identity and reaches code under test only through `call` / `get` / `exec`, which a
+   * separate runner_app worker answers. Only its counted `assert` calls can make it pass.
+   */
   content: string;
-  /** argv run as runner_app in /workspace; `{test}` is replaced by the staged test file path. */
-  command: string[];
 }
 
 export interface ExaminerAdapter {
@@ -30,7 +33,7 @@ export interface ExaminerAdapter {
   parse(stdout: string): unknown;
 }
 
-const DRAFT_KEYS = ['command', 'content', 'filename', 'id', 'requirementLabel'];
+const DRAFT_KEYS = ['content', 'filename', 'id', 'requirementLabel'];
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const MAX_TESTS = 50;
 const MAX_CONTENT = 256 * 1024;
@@ -61,15 +64,12 @@ export function validateDrafts(input: unknown): HiddenTestDraft[] {
     } catch {
       bad(`test ${i} filename is not a safe relative path`);
     }
+    if (!/\.c?js$/.test(filename)) bad(`test ${i} filename must end in .js or .cjs (hidden tests are harness modules)`);
     if (files.has(filename.toLowerCase())) bad(`test ${i} filename is duplicated`);
-    if (typeof o.content !== 'string' || Buffer.byteLength(o.content) > MAX_CONTENT) bad(`test ${i} content must be a string up to 256 KB`);
-    const cmd = o.command;
-    if (!Array.isArray(cmd) || cmd.length === 0 || cmd.length > 32) bad(`test ${i} command must be 1-32 arguments`);
-    for (const a of cmd as unknown[]) if (typeof a !== 'string' || a === '' || a.length > 512 || a.includes('\0')) bad(`test ${i} command has an invalid argument`);
-    if (!(cmd as string[]).some((a) => a.includes('{test}'))) bad(`test ${i} command must reference {test}`);
+    if (typeof o.content !== 'string' || o.content.trim() === '' || Buffer.byteLength(o.content) > MAX_CONTENT) bad(`test ${i} content must be a non-empty string up to 256 KB`);
     ids.add(o.id as string);
     files.add(filename.toLowerCase());
-    return { id: o.id as string, requirementLabel: o.requirementLabel as string, filename, content: o.content as string, command: [...(cmd as string[])] };
+    return { id: o.id as string, requirementLabel: o.requirementLabel as string, filename, content: o.content as string };
   });
 }
 
@@ -90,10 +90,12 @@ const CLAUDE_PROMPT = (taskFile: string, workspace: string) =>
     'You are the Examiner for a verified coding task. Do not modify any files.',
     `Read the task in ${taskFile} and the starting code in ${workspace}.`,
     'Draft hidden acceptance tests that a correct solution must pass and a wrong one must fail.',
-    'Reply with only a JSON object: {"tests":[{"id","requirementLabel","filename","content","command"}]}.',
-    'id: [A-Za-z0-9_-]; requirementLabel: one short line naming the requirement; filename: relative path;',
-    'content: the full test file; command: argv run from /workspace, using "{test}" for the test file path.',
-    'Tests run offline with only the repository and its prepared dependencies. Exit 0 means pass.',
+    'Reply with only a JSON object: {"tests":[{"id","requirementLabel","filename","content"}]}.',
+    'id: [A-Za-z0-9_-]; requirementLabel: one short line naming the requirement; filename: relative path ending in .js;',
+    'content: a CommonJS module `module.exports = async ({ call, get, exec, assert }) => { ... }`.',
+    'call(modulePath, exportName|null, ...args) calls code under test (paths relative to the repo root) in a separate process;',
+    'get(modulePath, exportName) reads an exported value; exec(argv, {input}) runs a command in the repo and returns {code, stdout, stderr};',
+    'assert is node:assert. The test passes only if it completes and makes at least one assertion. Tests run offline.',
   ].join('\n');
 
 /**
@@ -174,11 +176,11 @@ export type ApprovalDecision =
   | { action: 'reject'; reason?: string };
 
 export interface ApprovedSuite {
-  schema: 'verifact.hidden-suite/v1';
+  schema: 'verifact.hidden-suite/v2';
   taskId: string;
   decision: 'approve' | 'approve_with_edits';
   expectedCount: number;
-  tests: { id: string; requirementLabel: string; filename: string; command: string[]; sha256: string }[];
+  tests: { id: string; requirementLabel: string; filename: string; sha256: string }[];
   /** SHA-256 of the canonical suite without this field. */
   suiteDigest: string;
 }
@@ -203,11 +205,11 @@ export function commitApprovedHiddenTests(o: {
   if (existsSync(dest)) throw new VfError(`hidden tests for ${o.taskId} already exist; suites are write-once`);
 
   const body = {
-    schema: 'verifact.hidden-suite/v1' as const,
+    schema: 'verifact.hidden-suite/v2' as const,
     taskId: o.taskId,
     decision: d.action,
     expectedCount: tests.length,
-    tests: tests.map((t) => ({ id: t.id, requirementLabel: t.requirementLabel, filename: t.filename, command: t.command, sha256: sha256(t.content) })),
+    tests: tests.map((t) => ({ id: t.id, requirementLabel: t.requirementLabel, filename: t.filename, sha256: sha256(t.content) })),
   };
   const suite: ApprovedSuite = { ...body, suiteDigest: sha256(canonicalize(body)) };
   const tmp = join(o.store.dirs.hiddenTests, `.${o.taskId}.tmp-${randomBytes(4).toString('hex')}`);
@@ -238,7 +240,7 @@ export function loadApprovedSuite(store: HostStorePaths, taskId: string): { suit
     throw new VfError(`no readable approved hidden suite for ${taskId}`);
   }
   const { suiteDigest, ...body } = suite;
-  if (suite.schema !== 'verifact.hidden-suite/v1' || suite.taskId !== taskId || sha256(canonicalize(body)) !== suiteDigest) {
+  if (suite.schema !== 'verifact.hidden-suite/v2' || suite.taskId !== taskId || sha256(canonicalize(body)) !== suiteDigest) {
     throw new VfError(`hidden suite for ${taskId} is tampered (suite digest mismatch)`);
   }
   if (!Array.isArray(suite.tests) || suite.tests.length !== suite.expectedCount) throw new VfError(`hidden suite for ${taskId} is tampered (count mismatch)`);

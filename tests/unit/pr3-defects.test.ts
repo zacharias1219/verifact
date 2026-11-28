@@ -115,8 +115,19 @@ describe('Defect G: approval digest covers the whole dependency diff', () => {
 const ALNUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
 const rand = (n: number, alphabet = ALNUM) => Array.from(randomBytes(n), (b) => alphabet[b % alphabet.length]).join('');
 const anthropic = () => ['sk', 'ant', 'api03', rand(48)].join('-');
-/** 28 random alnum chars with at least one digit and letter: entropy well above 4. */
-const strong = () => `Q7${rand(26)}`;
+/**
+ * 28 distinct alnum characters including a digit: entropy is exactly log2(28) = 4.81, always above the
+ * scanner's 4.0 threshold. (Random bytes modulo the alphabet could repeat characters and, rarely, dip
+ * below it: that made this test flaky on main.)
+ */
+const strong = () => {
+  const pool = [...ALNUM.replace(/[Q7]/g, '')];
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = randomBytes(1)[0]! % (i + 1);
+    [pool[i], pool[j]] = [pool[j]!, pool[i]!];
+  }
+  return `Q7${pool.slice(0, 26).join('')}`;
+};
 const scan = (files: Record<string, string | Buffer>) => {
   const d = dir(files);
   return scanTree(d, Object.keys(files), { allowlist: [] });
