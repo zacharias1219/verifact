@@ -8,6 +8,7 @@ import { HardenedContainerDriver } from '../../src/rooms/hardened-container-driv
 import { initHostStore, resolveHostStore } from '../../src/store/host-store.js';
 import { runCommand } from '../../src/util/exec.js';
 import { cleanupTempDirs, makeGitRepo, makeTempDir } from '../helpers.js';
+import { liveLabels } from '../live-rooms.js';
 
 /**
  * QA PR #4 defect O: only an exception thrown by the called function may satisfy a negative assertion.
@@ -37,7 +38,7 @@ async function judge(tests: HiddenTestDraft[], patch: string) {
   writeFileSync(join(snap, 'src', 'ok.js'), 'module.exports = () => 1;\n');
   commitApprovedHiddenTests({ store, taskId: 't-fault', drafts: tests, decision: { action: 'approve' } });
   const label = `judge-fault-${Date.now()}-${Math.floor(performance.now())}`;
-  const driver = new HardenedContainerDriver({ runner: runCommand, labels: { 'verifact.test': label } });
+  const driver = new HardenedContainerDriver({ runner: runCommand, labels: liveLabels(label) });
   try {
     return await runJudge({ driver, runner: runCommand, snapshotDir: snap, patch, visibleChecks: [], suite: loadApprovedSuite(store, 't-fault'), testTimeoutMs: 60_000 });
   } finally {

@@ -10,6 +10,7 @@ import type { RoomDriver } from '../../src/rooms/types.js';
 import { initHostStore, resolveHostStore } from '../../src/store/host-store.js';
 import { runCommand } from '../../src/util/exec.js';
 import { cleanupTempDirs, makeGitRepo, makeTempDir } from '../helpers.js';
+import { liveLabels } from '../live-rooms.js';
 
 afterEach(cleanupTempDirs);
 
@@ -24,7 +25,7 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('dependency prep (live Docker
     initHostStore(store, repo, process.platform);
     const proxy = await startCredentialProxy({ allowlist: DEFAULT_POLICY.egressAllowlist, spendCapUsd: 1, priceUsdPerMTok: DEFAULT_POLICY.priceUsdPerMTok, credential: null });
     const label = `deps-live-${Date.now()}`;
-    const driver = new HardenedContainerDriver({ runner: runCommand, labels: { 'verifact.test': label } });
+    const driver = new HardenedContainerDriver({ runner: runCommand, labels: liveLabels(label) });
     try {
       // Fixture lockfile generated inside a prep room (no npm run on the host).
       const pkgDir = makeTempDir('vf-pkg-');
