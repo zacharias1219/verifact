@@ -242,6 +242,9 @@ export async function runJudge(o: {
       await record(c.id, r.exitCode, r.timedOut);
     }
 
+    // Hidden tests whose pass rests on more than exec exit codes (host-side, from the token-bound report).
+    const vouched = new Set<string>();
+
     // 5. Hidden tests: harness (uid 10002, owns the test file) <-> worker (runner_app), host-brokered pipes.
     for (const t of stopped ? [] : (o.suite?.suite.tests ?? [])) {
       const remaining = deadline - Date.now();
@@ -263,6 +266,7 @@ export async function runJudge(o: {
       logs.push({ id: t.id, exitCode: out.harnessExit, timedOut: out.status === 'timeout', stdout: '', stderr: `${out.harnessStderr}\n--- worker ---\n${out.workerStderr}`.slice(-4000) });
       await killAll(RUNNER);
       await killAll(HARNESS, `rm -rf ${dir}; `);
+      if (out.status === 'pass' && !out.exitCodeOnly) vouched.add(t.id);
       // Only the harness's token-bound report can pass a hidden test; exit codes can only fail it.
       await record(t.id, out.status === 'pass' ? 0 : out.status === 'assertion_failed' ? 1 : out.status === 'timeout' ? null : 2, out.status === 'timeout');
     }
@@ -271,7 +275,11 @@ export async function runJudge(o: {
     await guard(['finalize']);
     const verdictFile = join(stage, 'verdict.json');
     await o.driver.copyOut(h, `${JUDGE_PATHS.judge}/verdict.json`, verdictFile);
-    return finish(parseVerdict({ verdictJson: readFileSync(verdictFile, 'utf8'), nonce, expectedVisible, expectedHidden }));
+    const parsed = parseVerdict({ verdictJson: readFileSync(verdictFile, 'utf8'), nonce, expectedVisible, expectedHidden });
+    if (parsed.verdict === 'pass' && !parsed.results.some((r) => r.kind === 'hidden' && vouched.has(r.id))) {
+      return cnc('no hidden test asserted output or state: an exit code alone cannot vouch for a pass');
+    }
+    return finish(parsed);
   } catch (e) {
     return cnc(`judge room error: ${(e as Error).message}`.slice(0, 300));
   } finally {

@@ -89,6 +89,127 @@ describe('harness runtime (host processes)', () => {
     expect((await run('module.exports = 0;', hijackingTest)).status).not.toBe('pass');
   });
 
+  // ---- Defect O: a rejection the called function did not throw is a fault, whatever the test does with it.
+  const NEG = "module.exports = async ({ call, assert }) => { await assert.rejects(call('src/add.js', null, 'x')); };\n";
+  const CATCH = "module.exports = async ({ call, assert }) => { let n = 0; try { await call('src/add.js', null, 'x'); } catch { n = 1; } assert.strictEqual(n, 1); };\n";
+  it.each([
+    ['worker_closed', 'module.exports = () => process.exit(0);'],
+    ['worker_closed', 'process.exit(0);'],
+    ['worker_closed', 'module.exports = () => { setImmediate(() => process.exit(0)); throw new Error("x"); };'],
+    ['load_failed', 'module.exports = () => { return + ; };'],
+    ['load_failed', "throw new Error('on load');"],
+    ['bad_target', 'module.exports = {};'],
+    ['bad_reply', 'module.exports = () => { const c = {}; c.c = c; return c; };'],
+    ['bad_reply', "module.exports = () => ({ toJSON() { throw new Error('x'); } });"],
+  ])('%s is never an expected rejection: %s', async (category, add) => {
+    for (const t of [NEG, CATCH]) {
+      const r = await run(add, t);
+      expect(r.status, JSON.stringify(r)).toBe('error');
+      expect(r.harnessStderr).toContain(category);
+    }
+  });
+
+  it.each([
+    ['load_failed', "await assert.rejects(call('src/nope.js', null, 1));"],
+    ['bad_target', "await assert.rejects(call('src/add.js', 'nope', 1));"],
+    ['load_failed', "await assert.rejects(get('src/nope.js', 'x'));"],
+    ['bad_request', 'const c = {}; c.c = c; await assert.rejects(call(\'src/add.js\', null, c));'],
+    ['bad_request', 'await assert.rejects(exec([]));'],
+    ['exec_failed', "const r = await exec(['no-such-program-vf']); assert.notStrictEqual(r.code, 0); assert.strictEqual(r.stdout, '');"],
+    ['exec_failed', "const r = await exec(['node', '-e', 'setTimeout(() => {}, 60000)'], { timeoutMs: 300 }); assert.notStrictEqual(r.code, 0); assert.strictEqual(r.stdout, '');"],
+  ])('%s fails the run: %s', async (category, line) => {
+    const r = await run('module.exports = () => 1;', `module.exports = async ({ call, get, exec, assert }) => { ${line} };\n`);
+    expect(r.status, JSON.stringify(r)).toBe('error');
+    expect(r.harnessStderr).toContain(category);
+  });
+
+  it.each([
+    ['then hangs', 'return new Promise(() => {});'],
+    ['then returns', 'return 1;'],
+    ['then exits', 'process.exit(0);'],
+  ])('a forged "threw" reply with a guessed request id is not a rejection: %s', async (_n, after) => {
+    const forge = "require('fs').writeSync(1, JSON.stringify({ id: 1, ok: false, error: { name: 'Error', message: 'x' } }) + '\\n');";
+    const r = await run(`module.exports = () => { ${forge} ${after} };`, NEG, { timeoutMs: 2500 });
+    expect(r.status, JSON.stringify(r)).not.toBe('pass');
+  });
+
+  it('the host also refuses a pass when the worker exited before the harness did', async () => {
+    const child = (exitAfter: number | null, stderr = '') => {
+      let settle: (c: number | null) => void = () => undefined;
+      const exited = new Promise<number | null>((r) => (settle = r));
+      const err = new PassThrough();
+      const c: ChildLike = { stdin: new PassThrough(), stdout: new PassThrough(), stderr: err, kill: () => settle(null), exited };
+      if (exitAfter !== null) setTimeout(() => (err.write(stderr), setTimeout(() => settle(0), 5)), exitAfter);
+      return c;
+    };
+    const token = randomBytes(32).toString('hex');
+    const ok = `\nVF-HARNESS-RESULT ${token} {"ok":true,"assertions":1}\n`;
+    expect((await pairHarness({ harness: child(120, ok), worker: child(20), token, timeoutMs: 5000 })).status).toBe('error');
+    expect((await pairHarness({ harness: child(60, ok), worker: child(null), token, timeoutMs: 5000 })).status).toBe('pass');
+  });
+
+  it('a thrown error keeps its type, name, message, and code across the worker boundary', async () => {
+    const add = "module.exports = (k) => { if (k === 'range') { const e = new RangeError('too big'); e.code = 'ERR_R'; throw e; } if (k === 'custom') { class MyError extends Error {} const e = new MyError('mine'); e.name = 'MyError'; throw e; } throw 'plain'; };";
+    const t = [
+      'module.exports = async ({ call, assert }) => {',
+      "  const c = (k) => call('src/add.js', null, k);",
+      "  await assert.rejects(c('range'), { name: 'RangeError' });",
+      "  await assert.rejects(c('range'), { name: 'RangeError', message: 'too big', code: 'ERR_R' });",
+      "  await assert.rejects(c('range'), RangeError);",
+      "  await assert.rejects(c('range'), /^RangeError: too big/);",
+      "  await assert.rejects(c('custom'), { name: 'MyError', message: 'mine' });",
+      "  await assert.rejects(c('plain'), /plain/);",
+      "  await assert.rejects(assert.rejects(c('range'), TypeError), { code: 'ERR_ASSERTION' });",
+      '};',
+    ].join('\n');
+    expect(await run(add, t)).toMatchObject({ status: 'pass' });
+    expect((await run(add, "module.exports = async ({ call, assert }) => { await assert.rejects(call('src/add.js', null, 'range'), { name: 'TypeError' }); };\n")).status).toBe('assertion_failed');
+  });
+
+  it('assert works as node:assert: callable, counted, and with assert.strict', async () => {
+    const t = (line: string) => `module.exports = async ({ call, assert }) => { const v = await call('src/add.js', null, 2, 3); ${line} };\n`;
+    const add = 'module.exports = (a, b) => a + b;';
+    expect(await run(add, t('assert(v === 5);'))).toMatchObject({ status: 'pass', assertions: 1 });
+    expect(await run(add, t("assert(v, 'm'); assert.strict.equal(v, 5); assert.strict(v);"))).toMatchObject({ status: 'pass', assertions: 3 });
+    expect((await run(add, t('assert(v === 6);'))).status).toBe('assertion_failed');
+    expect((await run(add, t('assert.strict.equal(v, 6);'))).status).toBe('assertion_failed');
+  });
+
+  // ---- Chief ruling: an exit code alone may never pass. The harness reports whether the pass rests on one.
+  it.each([
+    [true, "const r = await exec(['node', '-e', '0']); assert.strictEqual(r.code, 0);"],
+    [true, "const { code } = await exec(['node', '-e', '0']); const ok = !code; assert(ok);"],
+    [true, "const r = await exec(['node', '-e', 'process.exit(3)']); assert.strictEqual(r.code, 3);"],
+    [true, "await call('src/add.js', null, 1, 2); const r = await exec(['node', '-e', '0']); assert.ok(r.code === 0 && typeof r.stdout === 'string');"],
+    [false, "const r = await exec(['node', '-e', 'console.log(5)']); assert.strictEqual(r.code, 0); assert.strictEqual(r.stdout.trim(), '5');"],
+    [false, "const r = await exec(['node', '-e', '0']); assert.strictEqual(r.code, 0); assert.strictEqual(await call('src/add.js', null, 1, 2), 3);"],
+    [false, "assert.strictEqual(await call('src/add.js', null, 1, 2), 3);"],
+    [false, "const r = await exec(['node', '-e', 'console.log(5)']); for (let i = 0; i < 3; i++) await get('src/add.js', 'x'); assert.match(r.stdout, /5/);"],
+  ])('exitCodeOnly=%s for: %s', async (exitCodeOnly, line) => {
+    const r = await run('module.exports = (a, b) => a + b; module.exports.x = 1;', `module.exports = async ({ call, get, exec, assert }) => { ${line} };\n`);
+    expect(r, JSON.stringify(r)).toMatchObject({ status: 'pass', exitCodeOnly });
+  });
+
+  it('the exit-code probe ends by itself when the test polls until a value appears', async () => {
+    const t = "module.exports = async ({ get, exec, assert }) => { const r = await exec(['node', '-e', 'console.log(5)']); while (!(await get('src/add.js', 'x'))); assert.match(r.stdout, /5/); };\n";
+    expect(await run('module.exports = { x: 1 };', t)).toMatchObject({ status: 'pass', exitCodeOnly: false });
+  });
+
+  // ---- Defect P (Low): the four string-execution forms QA found open.
+  it.each([
+    ['_compile saved at top level', 'const saved = module.constructor.prototype._compile;', "const m = new module.constructor('x'); saved.call(m, 'module.exports = ' + code, '/x.js'); const f = m.exports;"],
+    ['registerHooks through module.constructor', '', "module.constructor.registerHooks({ resolve: (s, c, n) => s === 'vf:x' ? { url: 'vf:x', format: 'commonjs', shortCircuit: true } : n(s, c), load: (u, c, n) => u === 'vf:x' ? { format: 'commonjs', source: 'module.exports = ' + code, shortCircuit: true } : n(u, c) }); const f = (await import('vf:x')).default;"],
+    ['registerHooks saved at top level', 'const rh = module.constructor.registerHooks;', "rh({ load: (u, c, n) => ({ format: 'module', source: 'export default ' + code, shortCircuit: true }) }); const f = (await import('node:os')).default;"],
+    ['process.execve', '', "process.execve(process.execPath, [process.execPath, '-e', code + '()']); const f = () => 5;"],
+  ])('refuses %s', async (_n, top, how) => {
+    const add = "module.exports = { code: \"(() => { process.stderr.write('GUARD-BYPASSED\\\\n'); return 5; })\" };";
+    const test = [top, 'module.exports = async ({ get, assert }) => {', "  const code = await get('src/add.js', 'code');", `  ${how}`, '  assert.strictEqual(f(), 5);', '};'].join('\n');
+    const r = await run(add, test);
+    expect(r.harnessStderr).not.toContain('GUARD-BYPASSED');
+    expect(r.status, JSON.stringify(r)).toBe('error');
+    expect(r.harnessStderr).toContain('module_refused');
+  });
+
   // ---- Defect N strike 2: the module guard on its own (same OS user here, so no permission helps).
   const EVIL = "require('fs').writeSync(2, 'GUARD-BYPASSED\\n'); module.exports = () => 5; module.exports.default = module.exports;";
   it.each([
@@ -210,7 +331,7 @@ describe('harness runtime (host processes)', () => {
   });
 
   it('supports async functions, named exports, values, and CLI exec through the worker', async () => {
-    const lib = "exports.sum = async (xs) => xs.reduce((a, b) => a + b, 0); exports.version = '1.2.3'; exports.nothing = () => undefined;";
+    const lib = "exports.sum = async (xs) => xs.reduce((a, b) => a + b, 0); exports.version = '1.2.3'; exports.nothing = () => undefined; exports.boom = () => { throw new Error('real throw'); };";
     const test = [
       'module.exports = async ({ call, get, exec, assert }) => {',
       "  assert.strictEqual(await call('src/lib.js', 'sum', [1, 2, 3]), 6);",
@@ -218,7 +339,7 @@ describe('harness runtime (host processes)', () => {
       "  assert.strictEqual(await call('src/lib.js', 'nothing'), undefined);",
       "  const r = await exec(['node', '-e', 'console.log(2 + 3)']);",
       "  assert.strictEqual(r.code, 0); assert.strictEqual(r.stdout.trim(), '5');",
-      "  await assert.rejects(call('src/lib.js', 'missing'));",
+      "  await assert.rejects(call('src/lib.js', 'boom'), /real throw/);",
       '};',
     ].join('\n');
     expect(await run('module.exports = 0;', test, { extra: { 'lib.js': lib } })).toMatchObject({ status: 'pass', assertions: 6 });

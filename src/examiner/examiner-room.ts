@@ -39,6 +39,55 @@ const MAX_TESTS = 50;
 const MAX_CONTENT = 256 * 1024;
 const DIRECT_WORKSPACE_LOAD = /(?:\brequire\s*\(|\bimport\s*\(|\bfrom\s+)\s*['"`][^'"`]*\bworkspace\b/;
 
+/** Text of each `assert(...)` / `assert.x(...)` argument list. */
+function assertionArgs(code: string): string[] {
+  const out: string[] = [];
+  for (const m of code.matchAll(/\bassert\b(?:\.\w+)*\s*\(/g)) {
+    const start = m.index + m[0].length;
+    let depth = 1;
+    let quote = '';
+    let i = start;
+    for (; i < code.length && depth > 0; i++) {
+      const c = code[i]!;
+      if (quote) {
+        if (c === '\\') i++;
+        else if (c === quote) quote = '';
+      } else if (c === '"' || c === "'" || c === '`') quote = c;
+      else if (c === '(') depth++;
+      else if (c === ')') depth--;
+    }
+    out.push(code.slice(start, i - 1));
+  }
+  return out;
+}
+
+const USES_EXEC = /\bexec\s*\(/;
+const READS_CODE = /\b(?:code|exitCode|status|signal)\b/;
+const READS_OUTPUT = /\bstd(?:out|err)\b|\b(?:call|get)\s*\(/;
+const withoutComments = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|[^:'"`\\])\/\/[^\n]*/g, '$1');
+
+/**
+ * Early, readable refusal of exit-code-only tests. Text-based: the Judge also replays every passing exec test
+ * with blank output, which is what stops a disguised one from vouching for a run.
+ */
+function checksOnlyExitCode(content: string): boolean {
+  const code = withoutComments(content);
+  if (!USES_EXEC.test(code)) return false;
+  if (!READS_OUTPUT.test(code)) return true;
+  const asserts = assertionArgs(code);
+  return asserts.length > 0 && asserts.every((a) => READS_CODE.test(a) && !READS_OUTPUT.test(a));
+}
+
+/** Notes for the human reviewer, shown with the drafts at the approval gate. */
+export function reviewWarnings(drafts: readonly HiddenTestDraft[]): string[] {
+  return drafts
+    .filter((d) => {
+      const code = withoutComments(d.content);
+      return USES_EXEC.test(code) && READS_CODE.test(code);
+    })
+    .map((d) => `${d.id}: checks an exec exit code. Confirm it also asserts on output or state: code that only exits with that code would satisfy the exit-code check.`);
+}
+
 /** Strict validation of drafted (or human-edited) hidden tests. */
 export function validateDrafts(input: unknown): HiddenTestDraft[] {
   const bad = (why: string): never => {
@@ -71,6 +120,7 @@ export function validateDrafts(input: unknown): HiddenTestDraft[] {
     // QA PR #4 defect N: code under test must run only in the worker. /workspace is also unreadable to the
     // harness user, so this check is an early, readable refusal rather than the security boundary.
     if (DIRECT_WORKSPACE_LOAD.test(o.content as string)) bad(`test ${i} loads repo code directly; reach it through call/get/exec instead of require/import of /workspace`);
+    if (checksOnlyExitCode(o.content as string)) bad(`test ${i} only checks an exec exit code; also assert on its stdout or stderr, or on state read through call/get`);
     ids.add(o.id as string);
     files.add(filename.toLowerCase());
     return { id: o.id as string, requirementLabel: o.requirementLabel as string, filename, content: o.content as string };
@@ -100,7 +150,10 @@ const CLAUDE_PROMPT = (taskFile: string, workspace: string) =>
     'call(modulePath, exportName|null, ...args) calls code under test (paths relative to the repo root) in a separate process;',
     'get(modulePath, exportName) reads an exported value; exec(argv, {input}) runs a command in the repo and returns {code, stdout, stderr};',
     'assert is node:assert. The test passes only if it completes and makes at least one assertion. Tests run offline.',
-    'Do not require or import repository files, packages, or code-running builtins (vm, child_process, worker_threads, module), and do not eval: those fail the test.',
+    'An exit code alone never counts: any test that checks an exec exit code must also assert on its stdout or stderr, or on state read through call/get.',
+    'For errors, assert the error itself, such as assert.rejects(call(...), { name: "RangeError" }). Only an error thrown by the called function is a rejection;',
+    'a crash, process.exit, a module that does not load, a missing export, or a command that cannot run or is killed fails the test. Use get to check that an export is absent.',
+    'Do not require or import repository files, packages, or code-running builtins (node:test, vm, child_process, worker_threads, module, cluster, inspector, repl, wasi), and do not eval: those fail the test.',
   ].join('\n');
 
 /**
@@ -152,7 +205,7 @@ export async function draftHiddenTests(o: {
   adapter: ExaminerAdapter;
   image?: string;
   timeoutMs: number;
-}): Promise<{ drafts: HiddenTestDraft[]; adapter: string }> {
+}): Promise<{ drafts: HiddenTestDraft[]; adapter: string; warnings: string[] }> {
   if (o.snapshot.verdict !== 'ok') throw new VfError('examiner needs a snapshot that passed the pre-copy secret gate');
   if (o.task.trim() === '') throw new VfError('task description is empty');
   const stage = mkdtempSync(join(tmpdir(), 'vf-examiner-'));
@@ -167,7 +220,8 @@ export async function draftHiddenTests(o: {
     await o.driver.copyIn(room, taskDir, '/verifact-task');
     const r = await o.driver.run(room, o.adapter.command({ taskFile: '/verifact-task/task.md', workspace: '/workspace' }), { timeoutMs: o.timeoutMs, workdir: '/workspace' });
     if (r.timedOut || r.exitCode !== 0) throw new VfError(`examiner ${o.adapter.name} ${r.timedOut ? 'timed out' : `exited ${r.exitCode}`}`);
-    return { drafts: validateDrafts(o.adapter.parse(r.stdout)), adapter: o.adapter.name };
+    const drafts = validateDrafts(o.adapter.parse(r.stdout));
+    return { drafts, adapter: o.adapter.name, warnings: reviewWarnings(drafts) };
   } finally {
     o.proxy.revokeToken(token);
     if (room) await o.driver.destroy(room);

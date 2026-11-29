@@ -7,6 +7,7 @@ import {
   commitApprovedHiddenTests,
   draftHiddenTests,
   loadApprovedSuite,
+  reviewWarnings,
   validateDrafts,
 } from '../../src/examiner/examiner-room.js';
 import type { HiddenTestDraft } from '../../src/examiner/examiner-room.js';
@@ -100,6 +101,51 @@ describe('validateDrafts', () => {
     ['relative require escaping to workspace', { tests: [draft('t1', { content: "const x = require(\"../../workspace/src/add.js\");\nmodule.exports = async ({ assert }) => assert.ok(x);" })] }],
   ])('rejects %s', (_n, input) => {
     expect(() => validateDrafts(input)).toThrow(/draft/i);
+  });
+});
+
+describe('exit-code-only hidden tests (Chief ruling)', () => {
+  const t = (line: string) => draft('t1', { content: `module.exports = async ({ call, get, exec, assert }) => {\n  ${line}\n};\n` });
+  it.each([
+    "const r = await exec(['node', 'cli.js']); assert.strictEqual(r.code, 0);",
+    "const { code } = await exec(['node', 'cli.js']); assert.ok(code === 0);",
+    "assert.equal((await exec(['node', 'cli.js'])).code, 0);",
+    "const r = await exec(['node', 'cli.js']); assert(r.code === 0); // checks stdout",
+    "const r = await exec(['node', 'cli.js']); /* call(get()) stdout */ assert.notStrictEqual(r.code, 1);",
+    "await call('src/setup.js'); const r = await exec(['node', 'cli.js']); assert.strictEqual(r.code, 0, 'exit');",
+  ])('validateDrafts refuses: %s', (line) => {
+    expect(() => validateDrafts({ tests: [t(line)] })).toThrow(/draft.*exit code/i);
+  });
+
+  it.each([
+    "const r = await exec(['node', 'cli.js']); assert.strictEqual(r.code, 0); assert.strictEqual(r.stdout.trim(), '5');",
+    "const { code, stdout } = await exec(['node', 'cli.js']); assert.strictEqual(code, 0); assert.match(stdout, /5/);",
+    "const r = await exec(['node', 'cli.js']); assert.strictEqual(r.code, 0); assert.strictEqual(await call('src/add.js', null, 1, 2), 3);",
+    "await exec(['node', 'gen.js']); assert.strictEqual(await get('out.js', 'n'), 1);",
+    "const r = await exec(['node', 'cli.js']); assert.deepStrictEqual(r, { code: 0, signal: null, stdout: 'x', stderr: '' });",
+    "const e = await call('src/parse.js', null, 'x'); assert.strictEqual(e.code, 'ERR_X');",
+  ])('validateDrafts accepts: %s', (line) => {
+    expect(validateDrafts({ tests: [t(line)] })).toHaveLength(1);
+  });
+
+  it('warns the human reviewer about every test that checks an exit code', () => {
+    const w = reviewWarnings([t("const r = await exec(['node', 'cli.js']); assert.strictEqual(r.code, 0); assert.match(r.stdout, /5/);"), draft('t2')]);
+    expect(w).toHaveLength(1);
+    expect(w[0]).toMatch(/^t1: .*exit code.*output/i);
+  });
+
+  it('draftHiddenTests hands the warnings to the reviewer', async () => {
+    const drafts = [t("const r = await exec(['node', 'cli.js']); assert.strictEqual(r.code, 0); assert.match(r.stdout, /5/);")];
+    const r = await draftHiddenTests({ driver: fakeDriver(JSON.stringify({ tests: drafts })).driver, proxy: fakeProxy(), snapshot: okSnapshot(), task: 'x', adapter: new MockExaminerAdapter(drafts), timeoutMs: 1000 });
+    expect(r.warnings).toEqual(reviewWarnings(drafts));
+  });
+
+  it('the Examiner prompt states the rules hidden tests must follow', () => {
+    const prompt = new ClaudeCodeExaminerAdapter().command({ taskFile: '/t', workspace: '/w' }).join('\n');
+    expect(prompt).toMatch(/exit code/i);
+    expect(prompt).toMatch(/stdout/);
+    expect(prompt).toContain('node:test');
+    expect(prompt).toMatch(/process\.exit|crash/i);
   });
 });
 

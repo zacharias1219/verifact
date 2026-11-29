@@ -10,6 +10,9 @@ import type { Readable, Writable } from 'node:stream';
  * - worker (runner_app, uid 10001): loads code under test and answers call/get/exec requests.
  * The worker never sees the test source, its path, or the token, and cannot write the harness's stderr.
  * Its exit code means nothing: a pass needs the token-bound report with at least one assertion and no failure.
+ * Only an exception thrown by the called function reaches the test as a rejection. Any other worker failure
+ * (it exits, a module does not load, an export is missing, a value or command cannot be handled) is a fault:
+ * the harness ends at once with a failure, so no assertion or catch can absorb it (QA PR #4 defect O).
  */
 
 /** JSON with markers for undefined, non-finite numbers, bigint, and functions (shared by both sides). */
@@ -34,24 +37,35 @@ const path = require('path'), { spawnSync } = require('child_process');
 ${CODEC}
 const load = (p) => require(path.isAbsolute(p) ? p : path.resolve(process.cwd(), p));
 const reply = (m) => out(pack(m));
+const read = (f, fallback) => { try { return f(); } catch { return fallback; } };
+const describe = (e) => {
+  const o = { name: read(() => String((e && e.name) || 'Error').slice(0, 200), 'Error'), message: read(() => String(e && e.message !== undefined ? e.message : e).slice(0, 2000), '') };
+  const code = read(() => e.code, undefined);
+  if (typeof code === 'string' || typeof code === 'number') o.code = code;
+  return o;
+};
 async function handle(m) {
-  try {
-    if (m.op === 'call') {
-      const mod = load(m.module);
-      const fn = m.export == null ? mod : mod[m.export];
-      if (typeof fn !== 'function') throw new TypeError('not a function: ' + (m.export == null ? 'module.exports' : m.export));
-      reply({ id: m.id, ok: true, value: await fn(...(m.args || [])) });
-    } else if (m.op === 'get') {
-      const mod = load(m.module);
-      reply({ id: m.id, ok: true, value: m.export == null ? mod : mod[m.export] });
-    } else if (m.op === 'exec') {
-      if (!Array.isArray(m.cmd) || m.cmd.length === 0) throw new TypeError('exec needs a command');
-      const r = spawnSync(m.cmd[0], m.cmd.slice(1), { cwd: process.cwd(), input: m.input || '', encoding: 'utf8', timeout: m.timeoutMs || 60000, maxBuffer: 16 * 1024 * 1024 });
-      reply({ id: m.id, ok: true, value: { code: r.status, signal: r.signal, stdout: r.stdout || '', stderr: r.stderr || '' } });
-    } else throw new Error('unknown op');
-  } catch (e) {
-    reply({ id: m.id, ok: false, error: { name: String((e && e.name) || 'Error'), message: String((e && e.message) || e).slice(0, 2000) } });
+  const fault = (category, e) => reply({ id: m.id, ok: false, fault: category, error: describe(e) });
+  const send = (value) => {
+    let line;
+    try { line = pack({ id: m.id, ok: true, value }); } catch (e) { return fault('bad_reply', e); }
+    out(line);
+  };
+  if (m.op === 'ping') return send(null);
+  if (m.op === 'exec') {
+    const r = spawnSync(m.cmd[0], m.cmd.slice(1), { cwd: process.cwd(), input: m.input || '', encoding: 'utf8', timeout: m.timeoutMs || 60000, maxBuffer: 16 * 1024 * 1024 });
+    // Could not start, timed out, overflowed, or was killed: a crash is not an expected exit.
+    if (r.error || r.signal || r.status === null) return fault('exec_failed', r.error || new Error('killed by ' + r.signal));
+    return send({ code: r.status, signal: r.signal, stdout: r.stdout || '', stderr: r.stderr || '' });
   }
+  if (m.op !== 'call' && m.op !== 'get') return fault('bad_request', new Error('unknown op'));
+  let mod, target, value;
+  try { mod = load(m.module); } catch (e) { return fault('load_failed', e); }
+  try { target = m.export == null ? mod : mod[m.export]; } catch (e) { return fault('bad_target', e); }
+  if (m.op === 'get') return send(target);
+  if (typeof target !== 'function') return fault('bad_target', new TypeError('not a function: ' + (m.export == null ? 'module.exports' : m.export)));
+  try { value = await target(...(m.args || [])); } catch (e) { return reply({ id: m.id, ok: false, error: describe(e) }); }
+  send(value);
 }
 let buf = '';
 process.stdin.setEncoding('utf8');
@@ -78,12 +92,12 @@ const toHost = (s) => {
 };
 process.stdout.write = (c, ...r) => process.stderr.write(c, ...r);
 const assertLib = require('assert');
-const assertFns = Object.freeze(Object.fromEntries(Object.keys(assertLib).filter((k) => typeof assertLib[k] === 'function').map((k) => [k, assertLib[k]])));
+const later = setTimeout, now = Date.now, { randomBytes } = require('crypto');
 const AssertionErrorType = assertLib.AssertionError;
 ${CODEC}
 const file = realpath(process.argv[2]);
 const runtimeDir = nodePath.dirname(realpath(process.argv[1])) + nodePath.sep;
-let token = null, buf = '', nextId = 1, closed = false, protocolError = false, refused = false, assertions = 0, done = false;
+let token = null, buf = '', closed = false, protocolError = false, refused = false, assertions = 0, done = false;
 // Module guard: the hidden test may load only Node builtins, its own file, and the root-owned runtime, and may
 // not run strings as code (a worker reply could be one). Builtins that execute code are refused too.
 const CODE_RUNNERS = new Set(['child_process', 'cluster', 'inspector', 'module', 'repl', 'test', 'vm', 'wasi', 'worker_threads']);
@@ -109,7 +123,16 @@ if (guarded) {
   const pin = (o, k, value) => Object.defineProperty(o, k, { value, writable: false, configurable: false });
   const getBuiltin = process.getBuiltinModule;
   pin(process, 'getBuiltinModule', (name) => (runsCode(name) ? refuse() : getBuiltin.call(process, name)));
-  for (const k of ['dlopen', 'binding', '_linkedBinding']) pin(process, k, refuse);
+  for (const k of ['dlopen', 'binding', '_linkedBinding', 'execve']) pin(process, k, refuse);
+  for (const k of ['registerHooks', 'register']) pin(nodeModule, k, refuse);
+  // Compiles exactly one file, once: the hidden test. A reference saved by the test is already spent.
+  const realCompile = nodeModule.prototype._compile;
+  let compiled = false;
+  pin(nodeModule.prototype, '_compile', function (content, filename, ...rest) {
+    if (compiled || filename !== file) return refuse();
+    compiled = true;
+    return realCompile.call(this, content, filename, ...rest);
+  });
   pin(globalThis, 'eval', refuse);
   for (const fn of [function () {}, async function () {}, function* () {}, async function* () {}]) {
     const proto = Object.getPrototypeOf(fn);
@@ -125,40 +148,81 @@ const finish = (o) => {
   toHost('\nVF-HARNESS-RESULT ' + token + ' ' + _stringify(o) + '\n');
   exitNow(o.ok ? 0 : 1);
 };
+const FAULTS = new Set(['worker_closed', 'load_failed', 'bad_target', 'bad_reply', 'bad_request', 'exec_failed']);
+/** Ends the harness at once, outside the test: nothing the test awaits or catches can turn it into a pass. */
+const fault = (category) => finish({ ok: false, category: FAULTS.has(category) ? category : 'worker_fault', assertions });
 const rpc = (m) => {
-  if (closed) return Promise.reject(new Error('worker closed'));
-  const id = nextId++;
-  return new Promise((resolve, reject) => { pending.set(id, { resolve, reject }); toWorker(pack(Object.assign({}, m, { id }))); });
+  if (closed) fault('worker_closed');
+  const id = randomBytes(16).toString('hex'); // unguessable, so code under test cannot pre-write a reply
+  let line;
+  try { line = pack(Object.assign({}, m, { id })); } catch { fault('bad_request'); }
+  return new Promise((resolve, reject) => { pending.set(id, { resolve, reject }); toWorker(line); });
 };
 const call = (module, exportName, ...args) => rpc({ op: 'call', module, export: exportName == null ? null : exportName, args });
 const get = (module, exportName) => rpc({ op: 'get', module, export: exportName == null ? null : exportName });
-const exec = (cmd, opts) => rpc({ op: 'exec', cmd, input: (opts && opts.input) || '', timeoutMs: (opts && opts.timeoutMs) || 60000 });
+const exits = [];
+const exec = (cmd, opts) => {
+  if (!Array.isArray(cmd) || cmd.length === 0 || !cmd.every((a) => typeof a === 'string')) fault('bad_request');
+  const i = exits.push(0) - 1;
+  return rpc({ op: 'exec', cmd, input: (opts && opts.input) || '', timeoutMs: (opts && opts.timeoutMs) || 60000 }).then((r) => { exits[i] = r && r.code; return r; });
+};
 const counted = (v) => { assertions++; return v; };
-const assert = new Proxy({}, { get: (_t, k) => {
-  if (k === 'AssertionError') return AssertionErrorType;
-  const f = assertFns[k];
-  if (typeof f !== 'function') return undefined;
-  return (...a) => { const r = f.apply(assertLib, a); return r && typeof r.then === 'function' ? r.then(counted) : counted(r); };
-} });
+const track = (f, self) => (...a) => { const r = f.apply(self, a); return r && typeof r.then === 'function' ? r.then(counted) : counted(r); };
+const makeAssert = (lib) => {
+  const fns = new Map(Object.keys(lib).filter((k) => k !== 'strict' && k !== 'AssertionError' && typeof lib[k] === 'function').map((k) => [k, track(lib[k], lib)]));
+  const ok = track(lib, undefined);
+  return new Proxy(() => undefined, {
+    apply: (_t, _self, a) => ok(...a),
+    get: (_t, k) => (k === 'AssertionError' ? AssertionErrorType : k === 'strict' ? strictAssert : fns.get(k)),
+    set: () => false,
+  });
+};
+const strictAssert = makeAssert(assertLib.strict);
+const assert = makeAssert(assertLib);
+/**
+ * Chief ruling: an exit code alone may never pass a run. Replays a passing test that used exec with every
+ * call/get/exec output blanked and only the real exit codes kept. If it still passes, it rests on exit codes.
+ * Bounded; a replay that does not finish counts as resting on them (fail closed).
+ */
+async function restsOnExitCodes(test, elapsedMs) {
+  if (exits.length === 0) return false;
+  process.on('unhandledRejection', () => undefined);
+  process.on('uncaughtException', () => undefined);
+  let i = 0, n = 0, polling;
+  const polled = new Promise((resolve) => { polling = resolve; });
+  const blank = (v) => { if (++n <= 1000) return Promise.resolve(v); polling(false); return new Promise(() => undefined); };
+  const api = { call: () => blank(undefined), get: () => blank(undefined), exec: () => blank({ code: exits[i++] ?? 0, signal: null, stdout: '', stderr: '' }), assert };
+  const replay = (async () => test(api))().then(() => true, () => false);
+  return Promise.race([replay, polled, new Promise((resolve) => later(resolve, elapsedMs + 2000, true))]);
+}
+const THROWN = Object.assign(Object.create(null), { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError });
 const onReply = (line) => {
   let m; try { m = unpack(line); } catch { protocolError = true; return; }
   const p = m && pending.get(m.id);
   if (!p) { protocolError = true; return; }
   pending.delete(m.id);
-  if (m.ok === true) p.resolve(m.value);
-  else { const e = new Error((m.error && m.error.message) || 'worker error'); e.name = 'WorkerError'; p.reject(e); }
+  if (m.ok === true) return p.resolve(m.value);
+  if (m.fault !== undefined) return fault(m.fault);
+  const d = m.error || {}, name = String(d.name || 'Error');
+  const e = new (THROWN[name] || Error)(String(d.message === undefined ? '' : d.message));
+  if (e.name !== name) Object.defineProperty(e, 'name', { value: name, configurable: true, writable: true });
+  if (d.code !== undefined) e.code = d.code;
+  p.reject(e);
 };
 async function start() {
   try {
     if (!guarded) return finish({ ok: false, category: 'no_module_guard', assertions });
     const test = require(file);
-    Object.defineProperty(nodeModule.prototype, '_compile', { value: refuse, writable: false, configurable: false });
     if (typeof test !== 'function') throw new TypeError('hidden test must export an async function');
+    const started = now();
     await test({ call, get, exec, assert });
+    const elapsed = now() - started;
+    await rpc({ op: 'ping' }); // the worker must still be alive when the test ends
     if (refused) return finish({ ok: false, category: 'module_refused', assertions }); // also when the test swallowed it
     if (protocolError) return finish({ ok: false, category: 'protocol_error', assertions });
     if (assertions === 0) return finish({ ok: false, category: 'no_assertions', assertions });
-    finish({ ok: true, assertions });
+    const total = assertions;
+    finish({ ok: true, exitCodeOnly: await restsOnExitCodes(test, elapsed), assertions: total });
   } catch (e) {
     if (refused) return finish({ ok: false, category: 'module_refused', assertions });
     finish({ ok: false, category: e && (e instanceof AssertionErrorType || e.code === 'ERR_ASSERTION') ? 'assertion_failed' : 'error', assertions });
@@ -174,8 +238,7 @@ process.stdin.on('data', (d) => {
 });
 process.stdin.on('end', () => {
   closed = true;
-  for (const p of pending.values()) p.reject(new Error('worker closed'));
-  pending.clear();
+  fault('worker_closed'); // the host closes this pipe only when the worker is gone
 });
 `;
 
@@ -201,6 +264,8 @@ export type HarnessStatus = 'pass' | 'assertion_failed' | 'error' | 'timeout';
 export interface HarnessOutcome {
   status: HarnessStatus;
   assertions: number;
+  /** The pass rests on exec exit codes alone, so it cannot vouch for the run. */
+  exitCodeOnly: boolean;
   harnessExit: number | null;
   /** Host-side diagnostics only; never sent to the Builder. */
   harnessStderr: string;
@@ -225,12 +290,21 @@ export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; to
     if (workerStderr.length < MAX_CAPTURE) workerStderr += d;
   });
   o.harness.stdin.write(`${o.token}\n`);
-  o.harness.stdout.pipe(o.worker.stdin);
+  // Keep the worker's stdin open when the harness ends, so a worker that exits first did so on its own.
+  o.harness.stdout.pipe(o.worker.stdin, { end: false });
   o.worker.stdout.pipe(o.harness.stdin);
+  let harnessDone = false;
+  let workerGone = false;
+  void o.worker.exited.then(() => {
+    workerGone = !harnessDone;
+  });
 
   let timer: NodeJS.Timeout | undefined;
   const timedOut = await Promise.race([
-    o.harness.exited.then(() => false),
+    o.harness.exited.then(() => {
+      harnessDone = true;
+      return false;
+    }),
     new Promise<boolean>((resolve) => {
       timer = setTimeout(() => resolve(true), o.timeoutMs);
     }),
@@ -250,17 +324,18 @@ export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; to
   ]);
   clearTimeout(grace);
 
-  const base = { harnessExit, harnessStderr: harnessStderr.slice(-4000), workerStderr: workerStderr.slice(-4000) };
+  const base = { exitCodeOnly: false, harnessExit, harnessStderr: harnessStderr.slice(-4000), workerStderr: workerStderr.slice(-4000) };
   if (timedOut) return { status: 'timeout', assertions: 0, ...base };
   const lines = harnessStderr.split(/\r?\n/).filter((l) => l.startsWith(`VF-HARNESS-RESULT ${o.token} `));
   if (lines.length !== 1) return { status: 'error', assertions: 0, ...base };
-  let r: { ok?: unknown; assertions?: unknown; category?: unknown };
+  if (workerGone) return { status: 'error', assertions: 0, ...base };
+  let r: { ok?: unknown; assertions?: unknown; category?: unknown; exitCodeOnly?: unknown };
   try {
     r = JSON.parse(lines[0]!.slice(`VF-HARNESS-RESULT ${o.token} `.length)) as typeof r;
   } catch {
     return { status: 'error', assertions: 0, ...base };
   }
   const assertions = Number.isSafeInteger(r.assertions) ? (r.assertions as number) : 0;
-  if (r.ok === true && assertions > 0 && harnessExit === 0) return { status: 'pass', assertions, ...base };
+  if (r.ok === true && assertions > 0 && harnessExit === 0) return { status: 'pass', assertions, ...base, exitCodeOnly: r.exitCodeOnly !== false };
   return { status: r.category === 'assertion_failed' ? 'assertion_failed' : 'error', assertions, ...base };
 }
