@@ -87,10 +87,11 @@ describe('macOS Keychain sealing (mocked security CLI)', () => {
     const items = new Map<string, string>();
     const calls: { cmd: string; args: string[]; input: string | undefined }[] = [];
     const runner: CommandRunner = async (cmd, args, o) => {
-      calls.push({ cmd, args, input: o?.input });
+      const input = o?.input === undefined ? undefined : String(o.input);
+      calls.push({ cmd, args, input });
       if (cmd !== 'security') return { code: 127, stdout: '', stderr: 'not found' };
       if (args[0] === '-i') {
-        const m = /add-generic-password -U -s (\S+) -a (\S+) -w ([0-9a-f]+)/.exec(o?.input ?? '');
+        const m = /add-generic-password -U -s (\S+) -a (\S+) -w ([0-9a-f]+)/.exec(input ?? '');
         if (!m) return { code: 1, stdout: '', stderr: 'bad input' };
         items.set(`${m[1]}/${m[2]}`, m[3]!);
         return { code: 0, stdout: '', stderr: '' };

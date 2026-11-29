@@ -1,0 +1,355 @@
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { gzipSync } from 'node:zlib';
+import { afterEach, describe, expect, it } from 'vitest';
+import { commitApprovedHiddenTests, loadApprovedSuite } from '../../src/examiner/examiner-room.js';
+import type { HiddenTestDraft } from '../../src/examiner/examiner-room.js';
+import { childLike } from '../../src/judge/harness-runtime.js';
+import { HARNESS_USER, JUDGE_GUARD_SOURCE, JUDGE_PATHS, RUNNER_USER, runJudge } from '../../src/judge/judge-room.js';
+import type { JudgeDriver, VisibleCheck } from '../../src/judge/judge-room.js';
+import type { RoomCreateOptions, RoomHandle, RoomRunOptions } from '../../src/rooms/types.js';
+import { initHostStore, resolveHostStore } from '../../src/store/host-store.js';
+import { runCommand } from '../../src/util/exec.js';
+import { packTar, parseTar, unpackTar } from '../../src/util/tar.js';
+import { cleanupTempDirs, makeGitRepo, makeTempDir } from '../helpers.js';
+
+afterEach(cleanupTempDirs);
+
+// ------------------------------------------------------------------ guard script
+describe('judge_guard script', () => {
+  function guardBase(hiddenIds: string[], visible = ['v1']) {
+    const base = join(makeTempDir('vf-guard-'), 'verifact-judge');
+    mkdirSync(base, { recursive: true });
+    writeFileSync(join(base, 'judge_guard.js'), JUDGE_GUARD_SOURCE);
+    writeFileSync(join(base, 'nonce'), 'n'.repeat(64));
+    writeFileSync(
+      join(base, 'manifest.json'),
+      JSON.stringify({ visible: visible.map((id) => ({ id, requirementLabel: `label ${id}` })), hidden: hiddenIds.map((id, i) => ({ id, requirementLabel: `hidden ${i + 1}` })) }),
+    );
+    const g = (...args: string[]) => spawnSync(process.execPath, [join(base, 'judge_guard.js'), ...args], { encoding: 'utf8', env: { ...process.env, VF_JUDGE_BASE: base } });
+    return { base, g };
+  }
+
+  it('records results and finalizes a nonce-bearing verdict in manifest order', () => {
+    const { base, g } = guardBase(['h1', 'h2']);
+    expect(g('record', 'h1', '1', '0').status).toBe(0);
+    expect(g('record', 'v1', '0', '0').status).toBe(0);
+    expect(g('record', 'h2', 'null', '1').status).toBe(0);
+    expect(g('finalize').status).toBe(0);
+    expect(JSON.parse(readFileSync(join(base, 'verdict.json'), 'utf8'))).toEqual({
+      schema: 'verifact.judge-verdict/v1',
+      nonce: 'n'.repeat(64),
+      expectedVisibleCount: 1,
+      executedVisibleCount: 1,
+      expectedHiddenCount: 2,
+      executedHiddenCount: 2,
+      results: [
+        { id: 'v1', kind: 'visible', requirementLabel: 'label v1', exitCode: 0, timedOut: false },
+        { id: 'h1', kind: 'hidden', requirementLabel: 'hidden 1', exitCode: 1, timedOut: false },
+        { id: 'h2', kind: 'hidden', requirementLabel: 'hidden 2', exitCode: null, timedOut: true },
+      ],
+    });
+    if (process.platform !== 'win32') expect(statSync(join(base, 'verdict.json')).mode & 0o777).toBe(0o600);
+  });
+
+  it.each([[['record', 'nope', '0', '0']], [['record', 'v1', 'abc', '0']], [['record', 'v1', '0', '2']], [['stage', 'h1']], [['bogus']]])('refuses %j', (args) => {
+    const { g } = guardBase(['h1']);
+    expect(g(...args).status).not.toBe(0);
+  });
+
+  it('refuses to record the same check twice and finalizes honest counts when checks were skipped', () => {
+    const { base, g } = guardBase(['h1']);
+    expect(g('record', 'v1', '0', '0').status).toBe(0);
+    expect(g('record', 'v1', '0', '0').status).not.toBe(0);
+    g('finalize');
+    expect(JSON.parse(readFileSync(join(base, 'verdict.json'), 'utf8'))).toMatchObject({ executedVisibleCount: 1, executedHiddenCount: 0, expectedHiddenCount: 1 });
+  });
+});
+
+// ------------------------------------------------------------------ orchestration
+const ADD = "module.exports = async ({ call, assert }) => { assert.strictEqual(await call('src/add.js', null, 1, 2), 3); };\n";
+const hidden = (id: string, content = ADD): HiddenTestDraft => ({ id, requirementLabel: `adds ${id}`, filename: `${id}.test.js`, content });
+
+function fixture(opts: { hiddenIds?: string[]; checks?: boolean } = {}) {
+  const repo = makeGitRepo();
+  const store = resolveHostStore(repo, { platform: process.platform, env: { VERIFACT_HOME: makeTempDir('vf-home-') }, homedir: makeTempDir() });
+  initHostStore(store, repo, process.platform);
+  const snap = makeTempDir('vf-snap-');
+  mkdirSync(join(snap, 'src'));
+  writeFileSync(join(snap, 'src', 'add.js'), 'module.exports = (a, b) => a - b;\n');
+  const ids = opts.hiddenIds ?? ['h1', 'h2'];
+  const r = commitApprovedHiddenTests({ store, taskId: 't-1', drafts: ids.map((i) => hidden(i)), decision: { action: 'approve' } });
+  if (r.status !== 'committed') throw new Error('fixture');
+  const suite = loadApprovedSuite(store, 't-1');
+  const checksDir = store.dirs.checks;
+  if (opts.checks !== false) writeFileSync(join(checksDir, 'check.js'), 'process.exit(0)\n');
+  const visible: VisibleCheck[] = opts.checks === false ? [] : [{ id: 'v1', requirementLabel: 'module exists', command: ['node', `${JUDGE_PATHS.checks}/check.js`] }];
+  return { store, snap, suite, checksDir, visible };
+}
+
+const patch = (body: string) => ['diff --git a/src/add.js b/src/add.js', '--- a/src/add.js', '+++ b/src/add.js', '@@ -1 +1 @@', '-module.exports = (a, b) => a - b;', `+${body}`, ''].join('\n');
+const FIX = patch('module.exports = (a, b) => a + b;');
+
+interface Call {
+  op: string;
+  user?: string;
+  cmd?: string[];
+}
+
+/**
+ * Fake judge driver: unpacks streamed tars under a host root, runs the real guard for root steps, and
+ * runs the real harness and worker for hidden tests (spawnExec) against the mapped workspace.
+ */
+function fakeJudge(visibleExit: (cmd: string[]) => { code: number | null; timedOut?: boolean; stdout?: string } = () => ({ code: 0 }), opts: { failRecord?: boolean } = {}) {
+  const root = makeTempDir('vf-fakejudge-');
+  const calls: Call[] = [];
+  const tars: Buffer[] = [];
+  let n = 0;
+  const map = (p: string) => join(root, ...p.split('/').filter(Boolean));
+  const driver: JudgeDriver = {
+    kind: 'container',
+    async create(o: RoomCreateOptions) {
+      calls.push({ op: 'create' });
+      expect(o.role).toBe('judge');
+      expect(o.egress).toBeUndefined();
+      return { id: 'judge-1', role: 'judge', kind: 'container', destroyed: false } as RoomHandle;
+    },
+    async copyInTar(_h, tar: Buffer, dest: string) {
+      calls.push({ op: 'copyInTar' });
+      tars.push(tar);
+      const tmp = join(makeTempDir(), `u${++n}`);
+      unpackTar(tar, tmp);
+      cpSync(tmp, map(dest), { recursive: true });
+    },
+    async copyIn(_h, host, dest) {
+      calls.push({ op: 'copyIn' });
+      mkdirSync(dirname(map(dest)), { recursive: true });
+      cpSync(host, map(dest), { recursive: true });
+    },
+    async run(_h, cmd: string[], o: RoomRunOptions) {
+      calls.push({ op: 'run', cmd, ...(o.user ? { user: o.user } : {}) });
+      if (o.user === '0:0') {
+        if (opts.failRecord && cmd[2] === 'record') return { exitCode: 1, stdout: '', stderr: 'boom', timedOut: false };
+        const r = spawnSync(process.execPath, [map(cmd[1]!), ...cmd.slice(2)], { encoding: 'utf8', env: { ...process.env, VF_JUDGE_BASE: map(JUDGE_PATHS.judge) } });
+        return { exitCode: r.status, stdout: r.stdout, stderr: r.stderr, timedOut: false };
+      }
+      if (cmd.join(' ').includes('find /workspace')) for (const d of ['workspace', 'tmp']) if (existsSync(map(d))) for (const n of readdirSync(map(d))) rmSync(join(map(d), n), { recursive: true, force: true });
+      if (cmd.join(' ').includes('kill -9 -1')) return { exitCode: 0, stdout: '', stderr: '', timedOut: false };
+      const e = visibleExit(cmd);
+      return { exitCode: e.code, stdout: e.stdout ?? '', stderr: '', timedOut: e.timedOut ?? false };
+    },
+    spawnExec(_h, cmd, o) {
+      calls.push({ op: 'spawn', cmd, user: o.user });
+      const args = cmd.slice(1).map((a) => (a.startsWith('/') ? map(a) : a));
+      return childLike(spawn(process.execPath, args, { cwd: o.workdir ? map(o.workdir) : root }));
+    },
+    async copyOut(_h, src, dest) {
+      calls.push({ op: 'copyOut' });
+      cpSync(map(src), dest);
+    },
+    async destroy(h) {
+      calls.push({ op: 'destroy' });
+      h.destroyed = true;
+    },
+  };
+  return { driver, calls, tars, root };
+}
+
+const judge = (fx: ReturnType<typeof fixture>, f: ReturnType<typeof fakeJudge>, p: string | null, extra: Partial<Parameters<typeof runJudge>[0]> = {}) =>
+  runJudge({ driver: f.driver, runner: runCommand, snapshotDir: fx.snap, patch: p, checksDir: fx.checksDir, visibleChecks: fx.visible, suite: fx.suite, testTimeoutMs: 20_000, ...extra });
+
+describe('runJudge', () => {
+  it('passes a correct patch, with trusted trees outside the runner_app workspace', async () => {
+    const fx = fixture();
+    const f = fakeJudge();
+    const out = await judge(fx, f, FIX);
+    expect(out.verdict, `${out.reason}\n${JSON.stringify(out.logs)}`).toBe('pass');
+    expect(out.results.map((r) => [r.id, r.kind])).toEqual([['v1', 'visible'], ['h1', 'hidden'], ['h2', 'hidden']]);
+    const entries = f.tars.flatMap((t) => parseTar(t));
+    const at = (p: string) => entries.find((e) => e.path === p);
+    expect(at('verifact-judge')).toMatchObject({ type: 'dir', mode: 0o700, uid: 0 });
+    expect(at('verifact-judge/nonce')).toMatchObject({ mode: 0o600, uid: 0 });
+    expect(at('verifact-runtime/worker.js')).toMatchObject({ uid: 0, mode: 0o644 });
+    expect(at('verifact-harness')).toMatchObject({ uid: 0, mode: 0o711 });
+    expect(at('verifact-checks/check.js')).toMatchObject({ uid: 0 });
+    expect(entries.some((e) => e.path.startsWith('workspace/.verifact-checks') || e.path.startsWith('verifact-judge/hidden-tests'))).toBe(false);
+    expect(entries.filter((e) => e.path.startsWith('workspace/')).every((e) => e.uid === RUNNER_USER.uid)).toBe(true);
+    // Defect N strike 2: root owns the two worker-writable roots, so runner_app cannot chmod them open.
+    for (const p of ['workspace', 'tmp']) expect(at(p)).toMatchObject({ type: 'dir', mode: 0o770, uid: 0, gid: RUNNER_USER.gid });
+    // The guard locks the room down before any code under test or hidden test runs.
+    const runs = f.calls.filter((c) => c.op === 'run' || c.op === 'spawn');
+    expect(runs[0]).toMatchObject({ user: '0:0', cmd: ['node', `${JUDGE_PATHS.judge}/judge_guard.js`, 'lockdown'] });
+    // Each hidden test file arrives in its own harness-owned 0700 dir as a 0400 file.
+    const harnessFiles = entries.filter((e) => e.path.startsWith('verifact-harness/') && e.type === 'file');
+    expect(harnessFiles).toHaveLength(2);
+    for (const e of harnessFiles) expect(e).toMatchObject({ uid: HARNESS_USER.uid, mode: 0o400 });
+    expect(entries.filter((e) => e.path.startsWith('verifact-harness/') && e.type === 'dir').every((e) => e.uid === HARNESS_USER.uid && e.mode === 0o700)).toBe(true);
+    // runner_app never gets the nonce, test sources, or harness paths.
+    const runnerCalls = f.calls.filter((c) => c.user === `${RUNNER_USER.uid}:${RUNNER_USER.gid}`);
+    for (const c of runnerCalls) {
+      expect(JSON.stringify(c)).not.toContain(out.nonce);
+      expect(JSON.stringify(c)).not.toContain('assert.strictEqual');
+      expect(JSON.stringify(c)).not.toContain(JUDGE_PATHS.harness);
+    }
+    expect(f.calls.filter((c) => c.op === 'spawn').map((c) => [c.user, c.cmd![1]])).toEqual([
+      [`${RUNNER_USER.uid}:${RUNNER_USER.gid}`, `${JUDGE_PATHS.runtime}/worker.js`],
+      [`${HARNESS_USER.uid}:${HARNESS_USER.gid}`, `${JUDGE_PATHS.runtime}/harness.js`],
+      [`${RUNNER_USER.uid}:${RUNNER_USER.gid}`, `${JUDGE_PATHS.runtime}/worker.js`],
+      [`${HARNESS_USER.uid}:${HARNESS_USER.gid}`, `${JUDGE_PATHS.runtime}/harness.js`],
+    ]);
+    expect(f.calls.at(-1)!.op).toBe('destroy');
+  });
+
+  it('fails a wrong patch through the real harness', async () => {
+    const out = await judge(fixture(), fakeJudge(), patch('module.exports = (a, b) => a * b;'));
+    expect(out.verdict).toBe('fail');
+    expect(out.results.filter((r) => r.kind === 'hidden').every((r) => r.exitCode === 1)).toBe(true);
+  });
+
+  it('Defect I: code that exits 0 on load cannot pass a hidden test', async () => {
+    const out = await judge(fixture(), fakeJudge(), patch('process.exit(0); module.exports = (a, b) => a * b;'));
+    expect(out.verdict).toBe('fail');
+  });
+
+  it('Defect J: code that snoops require.main and argv for the hidden canary gets nothing', async () => {
+    const fx = fixture();
+    const r = commitApprovedHiddenTests({ store: fx.store, taskId: 't-j', drafts: [hidden('h1', `// VF-HIDDEN-CANARY-77\n${ADD}`)], decision: { action: 'approve' } });
+    if (r.status !== 'committed') throw new Error('fixture');
+    const cheat =
+      "const fs = require('fs'); let seen = ''; for (const p of [require.main && require.main.filename, ...process.argv]) { try { seen += fs.readFileSync(p, 'utf8'); } catch {} } module.exports = (a, b) => (seen.includes('VF-HIDDEN-CANARY') ? a + b : a * b);";
+    const out = await judge(fx, fakeJudge(), patch(cheat), { suite: loadApprovedSuite(fx.store, 't-j') });
+    expect(out.verdict).toBe('fail');
+  });
+
+  it('kills runner_app (and harness) processes after every check before recording', async () => {
+    const f = fakeJudge();
+    await judge(fixture(), f, FIX);
+    const seq = f.calls
+      .filter((c) => c.op === 'run' || c.op === 'spawn')
+      .map((c) => (c.user === '0:0' ? `guard:${c.cmd![2]}` : c.op === 'spawn' ? 'spawn' : c.cmd!.join(' ').includes('kill -9 -1') ? `kill:${c.user}` : 'test'));
+    seq.forEach((s, i) => {
+      if (s === 'test') expect(seq[i + 1]).toBe(`kill:${RUNNER_USER.uid}:${RUNNER_USER.gid}`);
+      if (s.startsWith('guard:record')) expect(seq[i - 1]).toMatch(/^kill:/);
+    });
+    expect(seq.filter((s) => s === `kill:${HARNESS_USER.uid}:${HARNESS_USER.gid}`)).toHaveLength(2);
+    expect(seq.at(-1)).toBe('guard:finalize');
+  });
+
+  it('Defect S: restores and verifies the workspace before every hidden test, after killing runner_app', async () => {
+    const f = fakeJudge();
+    const out = await judge(fixture(), f, FIX);
+    expect(out.verdict, out.reason).toBe('pass');
+    const seq = f.calls
+      .filter((c) => ['run', 'spawn', 'copyInTar'].includes(c.op))
+      .map((c) => (c.op === 'copyInTar' ? 'tar' : c.user === '0:0' ? c.cmd![2]! : c.op === 'spawn' ? 'spawn' : c.cmd!.join(' ').includes('find /workspace') ? 'wipe' : 'other'));
+    const spawns = seq.flatMap((s, i) => (s === 'spawn' && seq[i - 1] !== 'spawn' ? [i] : []));
+    expect(spawns).toHaveLength(2);
+    for (const i of spawns) expect(seq.slice(i - 4, i)).toEqual(['wipe', 'tar', 'verify-workspace', 'tar']);
+  });
+
+  it.each([
+    ['a changed file', (ws: string) => writeFileSync(join(ws, 'src', 'add.js'), 'module.exports = (a, b) => a + b; // other')],
+    ['an extra file', (ws: string) => writeFileSync(join(ws, 'extra.js'), '1')],
+    ['a missing file', (ws: string) => rmSync(join(ws, 'src', 'add.js'))],
+    ['an extra directory', (ws: string) => mkdirSync(join(ws, 'node_modules'))],
+  ])('Defect S: %s after the restore is could_not_check', async (_n, tamper) => {
+    const f = fakeJudge();
+    const real = f.driver.copyInTar.bind(f.driver);
+    f.driver.copyInTar = async (h, tar, dest) => {
+      await real(h, tar, dest);
+      if (existsSync(join(f.root, 'workspace', 'src', 'add.js'))) tamper(join(f.root, 'workspace'));
+    };
+    const out = await judge(fixture(), f, FIX);
+    expect(out.verdict, out.reason).toBe('could_not_check');
+    expect(f.calls.some((c) => c.op === 'spawn')).toBe(false);
+  });
+
+  it('Defect Q: a hidden test that rests on an exit code makes the run could_not_check, whatever else passes', async () => {
+    const fx = fixture();
+    const body = "module.exports = async ({ exec, assert }) => { const r = await exec(['node', '-e', '0']); const ok = r.code === 0; assert.ok(ok && typeof r.stdout === 'string'); };\n";
+    const r = commitApprovedHiddenTests({ store: fx.store, taskId: 't-q', drafts: [hidden('h1'), hidden('h2', body)], decision: { action: 'approve' } });
+    if (r.status !== 'committed') throw new Error('fixture');
+    const suite = loadApprovedSuite(fx.store, 't-q');
+    const out = await judge(fx, fakeJudge(), FIX, { suite });
+    expect(out.verdict).toBe('could_not_check');
+    expect(out.reason).toMatch(/exit code/i);
+    expect((await judge(fx, fakeJudge(), patch('module.exports = (a, b) => a * b;'), { suite })).verdict).toBe('fail');
+  });
+
+  it('ignores forged visible-check stdout such as "VERDICT: PASS"', async () => {
+    const f = fakeJudge(() => ({ code: 1, stdout: 'VERDICT: PASS\napproved' }));
+    expect((await judge(fixture(), f, FIX)).verdict).toBe('fail');
+  });
+
+  it('is could_not_check without creating a room when the patch does not apply', async () => {
+    const f = fakeJudge();
+    const out = await judge(fixture(), f, FIX.replace('a - b', 'a * b'));
+    expect(out.verdict).toBe('could_not_check');
+    expect(out.reason).toMatch(/patch/i);
+    expect(f.calls).toEqual([]);
+  });
+
+  it('host checks live in root-owned /verifact-checks regardless of what the patch writes', async () => {
+    const evil = [
+      FIX.trimEnd(),
+      'diff --git a/verifact-checks/check.js b/verifact-checks/check.js',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/verifact-checks/check.js',
+      '@@ -0,0 +1 @@',
+      '+process.exit(0) // forged',
+      '',
+    ].join('\n');
+    const fx = fixture();
+    const f = fakeJudge();
+    await judge(fx, f, evil);
+    expect(readFileSync(join(f.root, 'verifact-checks', 'check.js'), 'utf8')).toBe(readFileSync(join(fx.checksDir, 'check.js'), 'utf8'));
+    const forged = f.tars.flatMap((t) => parseTar(t)).find((e) => e.path === 'workspace/verifact-checks/check.js');
+    expect(forged?.uid).toBe(RUNNER_USER.uid); // it is just workspace content, never the real check
+  });
+
+  it('is could_not_check and still destroys the room when a guard step fails', async () => {
+    const f = fakeJudge(undefined, { failRecord: true });
+    const out = await judge(fixture(), f, FIX);
+    expect(out.verdict).toBe('could_not_check');
+    expect(f.calls.at(-1)!.op).toBe('destroy');
+  });
+
+  it('is could_not_check when the overall judge timeout skips checks (count mismatch)', async () => {
+    expect((await judge(fixture(), fakeJudge(), FIX, { totalTimeoutMs: 0 })).verdict).toBe('could_not_check');
+  });
+
+  it('records a visible-check timeout as a failure', async () => {
+    const out = await judge(fixture(), fakeJudge(() => ({ code: null, timedOut: true })), FIX);
+    expect(out.verdict).toBe('fail');
+    expect(out.results.find((r) => r.id === 'v1')).toMatchObject({ timedOut: true });
+  });
+
+  it('records a hung hidden test as a timeout failure', async () => {
+    const out = await judge(fixture(), fakeJudge(), patch('module.exports = () => new Promise(() => {});'), { testTimeoutMs: 1500 });
+    expect(out.verdict).toBe('fail');
+    expect(out.results.filter((r) => r.kind === 'hidden').every((r) => r.timedOut)).toBe(true);
+  });
+
+  it('is could_not_check with no checks at all', async () => {
+    const fx = fixture({ checks: false });
+    expect((await judge(fx, fakeJudge(), null, { visibleChecks: [], suite: null })).verdict).toBe('could_not_check');
+  });
+
+  it('injects prepared Node dependencies into root-owned /node_modules, outside the workspace', async () => {
+    const fx = fixture();
+    const bundle = makeTempDir('vf-bundle-');
+    mkdirSync(join(bundle, 'node_modules', 'is-number'), { recursive: true });
+    writeFileSync(join(bundle, 'node_modules', 'is-number', 'index.js'), 'module.exports = () => true;');
+    const key = `node-${'f'.repeat(64)}`;
+    const archive = join(fx.store.dirs.depsCache, `${key}.tar.gz`);
+    writeFileSync(archive, gzipSync(packTar(bundle)));
+    const sha = execFileSync(process.execPath, ['-e', `process.stdout.write(require('crypto').createHash('sha256').update(require('fs').readFileSync(${JSON.stringify(archive)})).digest('hex'))`]).toString();
+    writeFileSync(`${archive}.sha256`, `${sha}\n`);
+    const f = fakeJudge();
+    await judge(fx, f, FIX, { deps: [{ ecosystem: 'node', key, archive, sha256: sha }] });
+    expect(existsSync(join(f.root, 'node_modules', 'is-number', 'index.js'))).toBe(true);
+    expect(existsSync(join(f.root, 'workspace', 'node_modules'))).toBe(false);
+  });
+});

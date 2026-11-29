@@ -1,0 +1,359 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { cpSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { injectPreparedDependencies } from '../deps/dependency-prep.js';
+import type { CacheEntry } from '../deps/dependency-prep.js';
+import { VfError } from '../errors.js';
+import type { ApprovedSuite } from '../examiner/examiner-room.js';
+import { PREP_IMAGES } from '../rooms/images.js';
+import { assertSafeHostSource } from '../rooms/transfer.js';
+import type { RoomDriver, RoomHandle } from '../rooms/types.js';
+import type { CommandRunner } from '../util/exec.js';
+import { buildTar } from '../util/tar.js';
+import type { TarInput } from '../util/tar.js';
+import { HARNESS_SOURCE, WORKER_SOURCE, pairHarness, restsOnExitCodes } from './harness-runtime.js';
+import type { ChildLike, ExecControl, HarnessOutcome } from './harness-runtime.js';
+import { parseVerdict } from './verdict-parser.js';
+import type { ParsedVerdict } from './verdict-parser.js';
+
+/** Unprivileged identity for code under test (owns /workspace). Applied by `docker exec -u`, no capability needed. */
+export const RUNNER_USER = { name: 'runner_app', uid: 10001, gid: 10001 } as const;
+/** Separate identity for the hidden-test harness: holds the test source and the pass authority. */
+export const HARNESS_USER = { name: 'judge_harness', uid: 10002, gid: 10002 } as const;
+const RUNNER = `${RUNNER_USER.uid}:${RUNNER_USER.gid}`;
+const HARNESS = `${HARNESS_USER.uid}:${HARNESS_USER.gid}`;
+const ROOT = '0:0';
+
+/** Root-owned trees outside the runner_app-writable /workspace (QA PR #4 defect K). */
+export const JUDGE_PATHS = {
+  judge: '/verifact-judge',
+  runtime: '/verifact-runtime',
+  harness: '/verifact-harness',
+  checks: '/verifact-checks',
+  /** Prepared Node deps; Node resolves `/node_modules` from every path, including /verifact-checks. */
+  nodeModules: '/node_modules',
+  pythonPath: '/vf-python',
+} as const;
+/** Run as runner_app, which owns everything inside both trees; root checks the result before any test runs. */
+const WIPE =
+  'kill -9 -1 2>/dev/null; cd /; find /workspace /tmp -mindepth 1 -maxdepth 1 ! -type l -exec chmod -R u+rwX {} + 2>/dev/null; find /workspace /tmp -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; true';
+const GUARD = `${JUDGE_PATHS.judge}/judge_guard.js`;
+
+/**
+ * judge_guard (root): owns /verifact-judge (0700). Records one result per manifest check and writes
+ * verdict.json (0600) carrying the per-run nonce that runner_app and the harness can never read.
+ * Root has no CAP_SETUID under --cap-drop=ALL, so the host starts every room process with `docker exec -u`.
+ */
+export const JUDGE_GUARD_SOURCE = String.raw`'use strict';
+const fs = require('fs'), path = require('path'), crypto = require('crypto');
+const base = process.env.VF_JUDGE_BASE || '/verifact-judge';
+const [cmd, ...a] = process.argv.slice(2);
+const die = (m) => { process.stderr.write('judge_guard: ' + m + '\n'); process.exit(2); };
+const M = JSON.parse(fs.readFileSync(path.join(base, 'manifest.json'), 'utf8'));
+const J = path.join(base, 'results.jsonl');
+const read = () => fs.existsSync(J) ? fs.readFileSync(J, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+const find = (id) => {
+  const v = M.visible.find((x) => x.id === id); if (v) return { kind: 'visible', t: v };
+  const h = M.hidden.find((x) => x.id === id); if (h) return { kind: 'hidden', t: h };
+  return null;
+};
+/**
+ * Invariant (QA PR #4 defect N): no path is both writable by runner_app and reachable by the harness user.
+ * Root owns the two runner_app trees, so their 0770 mode cannot be changed by runner_app. Everything else
+ * loses world-write (/var/tmp, /dev/shm, /dev/mqueue, ...); anything that cannot be fixed fails closed.
+ */
+const sharedOk = (p) => {
+  const st = fs.lstatSync(p);
+  if (!st.isDirectory() || st.uid !== 0 || st.gid !== 10001 || (st.mode & 0o7777) !== 0o770) die('unsafe ' + p);
+};
+/** QA PR #4 defect S: /workspace holds exactly the submitted files, byte for byte, and /tmp is empty. */
+function verifyWorkspace() {
+  const host = process.env.VF_JUDGE_BASE; // unit tests on the host
+  const root = (host ? path.dirname(base) : '') + '/workspace';
+  const W = JSON.parse(fs.readFileSync(path.join(base, 'workspace.json'), 'utf8'));
+  const dirs = new Set(W.dirs), files = new Map(W.files);
+  let seen = 0;
+  const walk = (rel) => {
+    for (const n of fs.readdirSync(root + '/' + rel)) {
+      const r = rel ? rel + '/' + n : n, p = root + '/' + r, st = fs.lstatSync(p);
+      seen++;
+      if (st.isDirectory()) { if (!dirs.has(r)) die('unexpected directory'); walk(r); }
+      else if (!st.isFile() || st.nlink !== 1 || files.get(r) !== crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')) die('workspace differs from the submitted patch');
+    }
+  };
+  walk('');
+  if (seen !== dirs.size + files.size) die('workspace is incomplete');
+  if (host) return;
+  for (const p of ['/workspace', '/tmp']) sharedOk(p);
+  if (fs.readdirSync('/tmp').length !== 0) die('/tmp is not empty');
+}
+function lockdown() {
+  const RUN = 10001, SHARED = ['/workspace', '/tmp'];
+  for (const p of SHARED) sharedOk(p);
+  const walk = (p) => {
+    if (p === '/proc' || p === '/sys' || SHARED.includes(p)) return;
+    let st = fs.lstatSync(p);
+    if (st.isSymbolicLink() || st.isCharacterDevice() || st.isBlockDevice()) return;
+    if (st.mode & 0o002) {
+      fs.chmodSync(p, st.mode & 0o7777 & ~0o002);
+      st = fs.lstatSync(p);
+    }
+    if (st.mode & 0o002 || st.uid === RUN || (st.gid === RUN && st.mode & 0o020)) die('worker-writable path outside its trees: ' + p);
+    if (!st.isDirectory()) return;
+    let names;
+    try { names = fs.readdirSync(p); } catch (e) { if (st.mode & 0o001) throw e; return; }
+    for (const n of names) walk(p === '/' ? '/' + n : p + '/' + n);
+  };
+  walk('/');
+}
+if (cmd === 'record') {
+  const [id, code, to] = a; const f = find(id); if (!f) die('unknown check');
+  if (read().some((r) => r.id === id)) die('already recorded');
+  if (!/^(null|\d{1,3})$/.test(code || '') || !/^[01]$/.test(to || '')) die('bad result');
+  fs.appendFileSync(J, JSON.stringify({ id, kind: f.kind, requirementLabel: f.t.requirementLabel, exitCode: code === 'null' ? null : Number(code), timedOut: to === '1' }) + '\n', { mode: 0o600 });
+} else if (cmd === 'lockdown') {
+  // Host unit tests point VF_JUDGE_BASE at a temp dir; in the room nothing can set it for this root exec.
+  if (!process.env.VF_JUDGE_BASE) lockdown();
+} else if (cmd === 'verify-workspace') {
+  verifyWorkspace();
+} else if (cmd === 'finalize') {
+  const order = [...M.visible.map((x) => x.id), ...M.hidden.map((x) => x.id)];
+  const rs = read().sort((x, y) => order.indexOf(x.id) - order.indexOf(y.id));
+  const v = {
+    schema: 'verifact.judge-verdict/v1',
+    nonce: fs.readFileSync(path.join(base, 'nonce'), 'utf8').trim(),
+    expectedVisibleCount: M.visible.length,
+    executedVisibleCount: rs.filter((r) => r.kind === 'visible').length,
+    expectedHiddenCount: M.hidden.length,
+    executedHiddenCount: rs.filter((r) => r.kind === 'hidden').length,
+    results: rs,
+  };
+  const out = path.join(base, 'verdict.json');
+  fs.writeFileSync(out, JSON.stringify(v), { mode: 0o600 }); fs.chmodSync(out, 0o600);
+} else die('unknown command');
+`;
+
+export interface VisibleCheck {
+  id: string;
+  requirementLabel: string;
+  /**
+   * argv run as runner_app in /workspace; host checks are at /verifact-checks (root-owned). Visible checks
+   * are exit-code checks; anti-cheat authority for requirements comes from the hidden harness tests.
+   */
+  command: string[];
+}
+
+export interface JudgeDriver extends RoomDriver {
+  copyInTar(handle: RoomHandle, tar: Buffer, roomDest: string): Promise<void>;
+  spawnExec(handle: RoomHandle, cmd: string[], opts: { user: string; workdir?: string; tmpdir?: string }): ChildLike;
+}
+
+export interface JudgeOutcome extends ParsedVerdict {
+  nonce: string;
+  /** Host-side logs for local inspection only. Never passed to the Builder (see retry-redactor). */
+  logs: { id: string; exitCode: number | null; timedOut: boolean; stdout: string; stderr: string }[];
+}
+
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+/**
+ * AC-5: one fresh offline Judge (`--network=none`, no egress, no secrets, cap-drop ALL) with three
+ * identities: root (guard, nonce, verdict), runner_app (code under test, /workspace), and the harness
+ * (hidden test source and pass authority). Every failure path is `could_not_check`; the room is always destroyed.
+ */
+export async function runJudge(o: {
+  driver: JudgeDriver;
+  runner: CommandRunner;
+  image?: string;
+  snapshotDir: string;
+  patch: string | null;
+  deps?: CacheEntry[];
+  checksDir?: string;
+  visibleChecks: VisibleCheck[];
+  suite: { suite: ApprovedSuite; files: Map<string, Buffer> } | null;
+  testTimeoutMs?: number;
+  totalTimeoutMs?: number;
+}): Promise<JudgeOutcome> {
+  const nonce = randomBytes(32).toString('hex');
+  const logs: JudgeOutcome['logs'] = [];
+  const expectedVisible = o.visibleChecks.length;
+  const expectedHidden = o.suite?.suite.expectedCount ?? 0;
+  const finish = (p: ParsedVerdict): JudgeOutcome => ({ ...p, nonce, logs });
+  const cnc = (reason: string) => finish(parseVerdict({ verdictJson: null, nonce, expectedVisible, expectedHidden, error: reason }));
+
+  const ids = new Set<string>();
+  for (const c of [...o.visibleChecks, ...(o.suite?.suite.tests ?? [])]) {
+    if (!ID_RE.test(c.id) || ids.has(c.id)) return cnc(`invalid or duplicate check id ${JSON.stringify(c.id)}`);
+    ids.add(c.id);
+  }
+  for (const c of o.visibleChecks) {
+    if (!Array.isArray(c.command) || c.command.length === 0 || c.command.some((a) => typeof a !== 'string' || a.includes('\0'))) return cnc(`invalid command for ${c.id}`);
+  }
+  if (expectedVisible + expectedHidden === 0) return cnc('no visible or hidden checks configured');
+
+  const stage = mkdtempSync(join(tmpdir(), 'vf-judge-'));
+  let room: RoomHandle | undefined;
+  try {
+    // 1. Starting commit + Builder patch, applied on the host (data only; no code runs).
+    const ws = join(stage, 'workspace');
+    cpSync(o.snapshotDir, ws, { recursive: true });
+    if (o.patch !== null) {
+      const patchFile = join(stage, 'patch.diff');
+      writeFileSync(patchFile, o.patch);
+      const r = await o.runner('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', ws, 'apply', '--whitespace=nowarn', '--', patchFile], { timeoutMs: 120_000 });
+      if (r.code !== 0) return cnc(`patch did not apply: ${r.stderr.trim().split('\n')[0] ?? ''}`.slice(0, 300));
+    }
+    assertSafeHostSource(ws);
+
+    // 2. One archive: root-only judge tree, root-owned runtime and checks, unlistable harness root,
+    //    and the runner_app workspace. Nothing trusted lives under /workspace.
+    const manifest = {
+      visible: o.visibleChecks.map((c) => ({ id: c.id, requirementLabel: c.requirementLabel })),
+      hidden: (o.suite?.suite.tests ?? []).map((t) => ({ id: t.id, requirementLabel: t.requirementLabel })),
+    };
+    // QA PR #4 defect N: root owns both runner_app trees and runner_app gets access through its group, so it
+    // cannot chmod, rename, or replace them, and the harness user cannot traverse them. /tmp is therefore
+    // the worker's private temp dir; each hidden test gets its own inside its private harness dir.
+    const wsItems: TarInput[] = [
+      { path: 'tmp', type: 'dir', mode: 0o770, uid: 0, gid: RUNNER_USER.gid },
+      { path: 'workspace', type: 'dir', mode: 0o770, uid: 0, gid: RUNNER_USER.gid },
+    ];
+    walkInto(wsItems, ws, 'workspace', RUNNER_USER.uid, RUNNER_USER.gid);
+    const submitted = wsItems.slice(2).map((i) => ({ ...i, rel: i.path.slice('workspace/'.length) }));
+    const workspaceManifest = {
+      dirs: submitted.filter((i) => i.type === 'dir').map((i) => i.rel),
+      files: submitted.filter((i) => i.type === 'file').map((i) => [i.rel, createHash('sha256').update(i.data!).digest('hex')]),
+    };
+    const wsTar = buildTar(wsItems);
+    const items: TarInput[] = [
+      { path: 'verifact-judge', type: 'dir', mode: 0o700, uid: 0 },
+      { path: 'verifact-judge/nonce', type: 'file', mode: 0o600, uid: 0, data: Buffer.from(nonce) },
+      { path: 'verifact-judge/judge_guard.js', type: 'file', mode: 0o700, uid: 0, data: Buffer.from(JUDGE_GUARD_SOURCE) },
+      { path: 'verifact-judge/manifest.json', type: 'file', mode: 0o600, uid: 0, data: Buffer.from(JSON.stringify(manifest)) },
+      { path: 'verifact-judge/workspace.json', type: 'file', mode: 0o600, uid: 0, data: Buffer.from(JSON.stringify(workspaceManifest)) },
+      { path: 'verifact-runtime', type: 'dir', mode: 0o755, uid: 0 },
+      { path: 'verifact-runtime/worker.js', type: 'file', mode: 0o644, uid: 0, data: Buffer.from(WORKER_SOURCE) },
+      { path: 'verifact-runtime/harness.js', type: 'file', mode: 0o644, uid: 0, data: Buffer.from(HARNESS_SOURCE) },
+      { path: 'verifact-harness', type: 'dir', mode: 0o711, uid: 0 },
+      { path: 'verifact-checks', type: 'dir', mode: 0o755, uid: 0 },
+    ];
+    if (o.checksDir) {
+      assertSafeHostSource(o.checksDir);
+      walkInto(items, o.checksDir, 'verifact-checks', 0, 0);
+    }
+    items.push(...wsItems);
+
+    // 3. Fresh offline room; prepared deps go to root-owned trees outside /workspace.
+    room = await o.driver.create({ role: 'judge', image: o.image ?? PREP_IMAGES.node });
+    await o.driver.copyInTar(room, buildTar(items), '/');
+    for (const entry of o.deps ?? []) await injectPreparedDependencies({ driver: o.driver, handle: room, entry, workspace: '/' });
+
+    const h = room;
+    const deadline = Date.now() + (o.totalTimeoutMs ?? 300_000);
+    const testTimeout = o.testTimeoutMs ?? 120_000;
+    const guard = async (args: string[]) => {
+      const r = await o.driver.run(h, ['node', GUARD, ...args], { user: ROOT, timeoutMs: 30_000 });
+      if (r.exitCode !== 0) throw new VfError(`judge guard ${args[0]} failed`);
+    };
+    const killAll = async (user: string, before = '') => {
+      await o.driver.run(h, ['sh', '-c', `${before}kill -9 -1 2>/dev/null; true`], { user, timeoutMs: 15_000, keepOnTimeout: true }).catch(() => undefined);
+    };
+    const record = (id: string, exitCode: number | null, timedOut: boolean) =>
+      guard(['record', id, timedOut || exitCode === null ? 'null' : String(exitCode), timedOut ? '1' : '0']);
+
+    // Before any check or hidden test runs: root removes every other shared writable path, or fails closed.
+    await guard(['lockdown']);
+
+    // 4. Visible checks (exit code) as runner_app.
+    let stopped = false;
+    for (const c of o.visibleChecks) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        stopped = true; // skipped checks leave the executed count short: never a pass
+        break;
+      }
+      const r = await o.driver.run(h, c.command, { user: RUNNER, workdir: '/workspace', tmpdir: '/tmp', timeoutMs: Math.min(testTimeout, remaining), keepOnTimeout: true });
+      logs.push({ id: c.id, exitCode: r.exitCode, timedOut: r.timedOut, stdout: r.stdout.slice(-4000), stderr: r.stderr.slice(-4000) });
+      await killAll(RUNNER);
+      await record(c.id, r.exitCode, r.timedOut);
+    }
+
+    // 5. Hidden tests: harness (uid 10002, owns the test file) <-> worker (runner_app), host-brokered pipes.
+    //    Every attempt gets a fresh harness, worker, temp dir, /tmp, and workspace.
+    const freshen = async () => {
+      await o.driver.run(h, ['sh', '-c', WIPE], { user: RUNNER, workdir: '/', timeoutMs: 60_000, keepOnTimeout: true });
+      await o.driver.copyInTar(h, wsTar, '/');
+      await guard(['verify-workspace']); // root: exactly the submitted patch, or could_not_check (QA defect S)
+    };
+    const attempt = async (t: { id: string; filename: string }, limitMs: number, control: ExecControl | null): Promise<HarnessOutcome> => {
+      await freshen();
+      const dir = `${JUDGE_PATHS.harness}/${randomBytes(16).toString('hex')}`;
+      const file = `${dir}/${t.id}.cjs`;
+      await o.driver.copyInTar(
+        h,
+        buildTar([
+          { path: dir.slice(1), type: 'dir', mode: 0o700, uid: HARNESS_USER.uid, gid: HARNESS_USER.gid },
+          { path: `${dir.slice(1)}/tmp`, type: 'dir', mode: 0o700, uid: HARNESS_USER.uid, gid: HARNESS_USER.gid },
+          { path: file.slice(1), type: 'file', mode: 0o400, uid: HARNESS_USER.uid, gid: HARNESS_USER.gid, data: o.suite!.files.get(t.filename)! },
+        ]),
+        '/',
+      );
+      const worker = o.driver.spawnExec(h, ['node', `${JUDGE_PATHS.runtime}/worker.js`], { user: RUNNER, workdir: '/workspace', tmpdir: '/tmp' });
+      const harness = o.driver.spawnExec(h, ['node', `${JUDGE_PATHS.runtime}/harness.js`, file], { user: HARNESS, workdir: dir, tmpdir: `${dir}/tmp` });
+      const out = await pairHarness({ harness, worker, token: randomBytes(32).toString('hex'), timeoutMs: limitMs, control });
+      await killAll(RUNNER);
+      await killAll(HARNESS, `rm -rf ${dir}; `);
+      return out;
+    };
+    const restingOnExitCodes: string[] = [];
+    for (const t of stopped ? [] : (o.suite?.suite.tests ?? [])) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const started = Date.now();
+      const out = await attempt(t, Math.min(testTimeout, remaining), null);
+      const elapsed = Date.now() - started;
+      logs.push({ id: t.id, exitCode: out.harnessExit, timedOut: out.status === 'timeout', stdout: '', stderr: `${out.harnessStderr}\n--- worker ---\n${out.workerStderr}`.slice(-4000) });
+      // Only the harness's token-bound report can pass a hidden test; exit codes can only fail it.
+      await record(t.id, out.status === 'pass' ? 0 : out.status === 'assertion_failed' ? 1 : out.status === 'timeout' ? null : 2, out.status === 'timeout');
+      if (out.status !== 'pass') continue;
+      const replay = async (control: ExecControl | null): Promise<HarnessOutcome> => {
+        const left = deadline - Date.now();
+        if (left <= 0) return { ...out, status: 'timeout', category: null }; // out of time: fails closed
+        return attempt(t, Math.min(testTimeout, left, Math.max(10_000, elapsed * 3)), control);
+      };
+      if (await restsOnExitCodes(out, replay)) restingOnExitCodes.push(t.id);
+    }
+
+    // 6. Guard writes the nonce-bound verdict; only that file is parsed.
+    await guard(['finalize']);
+    const verdictFile = join(stage, 'verdict.json');
+    await o.driver.copyOut(h, `${JUDGE_PATHS.judge}/verdict.json`, verdictFile);
+    const parsed = parseVerdict({ verdictJson: readFileSync(verdictFile, 'utf8'), nonce, expectedVisible, expectedHidden });
+    if (parsed.verdict === 'pass' && restingOnExitCodes.length > 0) {
+      return cnc(`${restingOnExitCodes.length} hidden test(s) rest on an exit code, an empty output, or a side effect of a command whose exit code they check (or could not be replayed): no evidence, whatever else passed`);
+    }
+    return finish(parsed);
+  } catch (e) {
+    return cnc(`judge room error: ${(e as Error).message}`.slice(0, 300));
+  } finally {
+    if (room) await o.driver.destroy(room).catch(() => undefined);
+    rmSync(stage, { recursive: true, force: true });
+  }
+}
+
+function walkInto(items: TarInput[], abs: string, rel: string, uid: number, gid: number): void {
+  for (const name of readdirSync(abs).sort()) {
+    const a = join(abs, name);
+    const r = `${rel}/${name}`;
+    const st = lstatSync(a);
+    if (st.isDirectory()) {
+      items.push({ path: r, type: 'dir', mode: 0o755, uid, gid });
+      walkInto(items, a, r, uid, gid);
+    } else if (st.isFile()) {
+      items.push({ path: r, type: 'file', mode: process.platform !== 'win32' && (st.mode & 0o111) !== 0 ? 0o755 : 0o644, uid, gid, data: readFileSync(a) });
+    } else {
+      throw new VfError(`unsupported file in judge input: ${r}`);
+    }
+  }
+}

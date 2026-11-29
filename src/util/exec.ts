@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
@@ -29,7 +30,8 @@ export interface ExecResult {
 }
 
 export interface ExecOptions {
-  input?: string;
+  /** Stdin; a Buffer is written as raw bytes (e.g. a tar stream for `docker cp -`). */
+  input?: string | Buffer;
   timeoutMs?: number;
   /** Also return raw stdout bytes (`stdoutBytes`) for binary output such as `git cat-file --batch`. */
   binary?: boolean;
@@ -78,6 +80,21 @@ export function resolveExecutable(
     }
   }
   return null;
+}
+
+/**
+ * Streaming counterpart of `runCommand` with the same trust rules (absolute executable from trusted PATH,
+ * trusted cwd, `NoDefaultCurrentDirectoryInExePath=1`). No shell: `.cmd`/`.bat` targets are refused.
+ */
+export function spawnTrusted(cmd: string, args: string[], opts: { untrustedDirs?: string[] } = {}): ChildProcess {
+  const untrusted = [process.cwd(), ...(opts.untrustedDirs ?? [])];
+  const resolved = resolveExecutable(cmd, { platform: process.platform, env: process.env, untrustedDirs: untrusted });
+  if (!resolved) throw new Error(`command not found on trusted PATH: ${cmd}`);
+  if (process.platform === 'win32' && /\.(bat|cmd)$/i.test(resolved)) throw new Error(`refusing to stream through a shell shim: ${resolved}`);
+  const expanded = expandUntrusted(untrusted, process.platform);
+  const cwd = [tmpdir(), homedir()].map((d) => realOrSelf(d)).find((d) => !expanded.some((u) => isInside(d, u, process.platform)));
+  if (!cwd) throw new Error('no trusted working directory outside the target repository');
+  return spawn(resolved, args, { shell: false, cwd, env: { ...process.env, NoDefaultCurrentDirectoryInExePath: '1' }, windowsHide: true, stdio: 'pipe' });
 }
 
 /**
