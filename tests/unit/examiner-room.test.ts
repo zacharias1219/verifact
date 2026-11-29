@@ -118,6 +118,65 @@ describe('exit-code-only hidden tests (Chief ruling)', () => {
   });
 
   it.each([
+    "const r = await exec(['node', 'cli.js']); assert.strictEqual(r.code, 0, r.stderr);",
+    "const r = await exec(['node', 'cli.js']); assert.ok(r.code === 0, r.stdout);",
+    "const r = await exec(['node', 'cli.js']); assert(r.code === 0, `out ${r.stdout}`);",
+    "const { code: c, stderr } = await exec(['node', 'cli.js']); assert.equal(c, 0, stderr);",
+    "const r = await exec(['node', 'cli.js']); const ok = r.code === 0; assert.ok(ok, 'cli failed');",
+    "const r = await exec(['node', 'cli.js']); assert.ok(!r['code']);",
+    "const r = await exec(['node', 'cli.js', 'a) b', '\\'']); assert.strictEqual(Number(r.code), 0);",
+    "assert.equal((await exec(['node', 'cli.js'])).code, 0, 'stdout');",
+    "const r = await exec(['node', 'cli.js']); assert.strict.equal(r.code, 0); assert.notEqual(r.code, 1);",
+  ])('ignores messages and refuses: %s', (line) => {
+    expect(() => validateDrafts({ tests: [t(line)] })).toThrow(/exit code/i);
+  });
+
+  // QA defect R and its relatives: a field merely named code or status is not an exec exit code.
+  it.each([
+    "const r = await exec(['node', 'cli.js']); const body = JSON.parse(r.stdout); assert.strictEqual(body.status, 'ok');",
+    "const { stdout } = await exec(['node', 'cli.js']); const out = JSON.parse(stdout); assert.strictEqual(out.code, 'OK');",
+    "await exec(['node', 'build.js']); const res = await call('dist/out.js', null); assert.strictEqual(res.status, 'built');",
+    "const r = JSON.parse((await exec(['node', 'cli.js'])).stdout); assert.strictEqual(r.code, 0);",
+    "const r = await exec(['node', 'cli.js']); assert.strictEqual(r.code, 0); assert.strictEqual(r.stdout, '');",
+    "const r = await exec(['node', 'cli.js']); const lines = r.stdout.split('\\n'); assert.strictEqual(lines.length, 2);",
+    "const rs = await Promise.all([exec(['a']), exec(['b'])]); assert.deepStrictEqual(rs.map((r) => r.code), [0, 0]); assert.match(rs[0].stdout, /x/);",
+    "const e = await call('x.js', null); assert.strictEqual(e.signal, 'up'); await exec(['true']);",
+    "const r = await exec(['node', 'cli.js']); assert.strictEqual(/code (\\d)/.exec(r.stdout)[1], '0');",
+  ])('accepts: %s', (line) => {
+    expect(validateDrafts({ tests: [t(line)] })).toHaveLength(1);
+  });
+
+  it('rejects only the bad draft and reports why; the human-approved set is still all or nothing', async () => {
+    const good = draft('good');
+    const bad = { ...t("const r = await exec(['node', 'cli.js']); assert.strictEqual(r.code, 0);"), id: 'bad', filename: 'bad.test.js' };
+    const evil = draft('evil', { filename: '../evil.js' });
+    expect(validateDrafts({ tests: [bad, good, evil] }).map((d) => d.id)).toEqual(['good']);
+    const stdout = JSON.stringify({ tests: [bad, good, evil] });
+    const r = await draftHiddenTests({ driver: fakeDriver(stdout).driver, proxy: fakeProxy(), snapshot: okSnapshot(), task: 'x', adapter: new MockExaminerAdapter([good]), timeoutMs: 1000 });
+    expect(r.drafts.map((d) => d.id)).toEqual(['good']);
+    expect(r.rejected).toEqual([
+      { id: 'bad', reason: expect.stringMatching(/exit code/i) },
+      { id: 'evil', reason: expect.stringMatching(/filename/i) },
+    ]);
+    const s = store();
+    expect(() => commitApprovedHiddenTests({ store: s, taskId: 't-900', drafts: [good, bad], decision: { action: 'approve' } })).toThrow(/bad.*exit code/i);
+    expect(() => commitApprovedHiddenTests({ store: s, taskId: 't-900', drafts: [good], decision: { action: 'approve_with_edits', tests: [good, bad] } })).toThrow(/exit code/i);
+    expect(readdirSync(s.dirs.hiddenTests)).toEqual([]);
+  });
+
+  it.each([
+    ["await assert.rejects(call('src/add.js', null, 'x'));"],
+    ["await assert.rejects(call('src/add.js', null, 'x'), { name: 'TypeError' });"],
+    ["const r = await exec(['node', 'cli.js', 'x']); assert.notStrictEqual(r.code, 0); assert.match(r.stderr, /error/i);"],
+    ["assert.notStrictEqual(await call('src/add.js', null, 1, 2), 4);"],
+    ["assert.doesNotMatch(await call('src/add.js', null, 1, 2), /x/); await assert.rejects(call('src/add.js', null));"],
+  ])('refuses a suite with no positive assertion: %s', (line) => {
+    expect(() => validateDrafts({ tests: [t(line)] })).toThrow(/positive/i);
+    const positive = draft('pos');
+    expect(validateDrafts({ tests: [t(line), positive] }).map((d) => d.id)).toEqual(['t1', 'pos']);
+  });
+
+  it.each([
     "const r = await exec(['node', 'cli.js']); assert.strictEqual(r.code, 0); assert.strictEqual(r.stdout.trim(), '5');",
     "const { code, stdout } = await exec(['node', 'cli.js']); assert.strictEqual(code, 0); assert.match(stdout, /5/);",
     "const r = await exec(['node', 'cli.js']); assert.strictEqual(r.code, 0); assert.strictEqual(await call('src/add.js', null, 1, 2), 3);",
@@ -146,6 +205,8 @@ describe('exit-code-only hidden tests (Chief ruling)', () => {
     expect(prompt).toMatch(/stdout/);
     expect(prompt).toContain('node:test');
     expect(prompt).toMatch(/process\.exit|crash/i);
+    expect(prompt).toMatch(/at least one positive test/i);
+    expect(prompt).toMatch(/clean copy/i);
   });
 });
 

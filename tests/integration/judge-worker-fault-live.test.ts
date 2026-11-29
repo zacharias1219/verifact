@@ -19,6 +19,8 @@ afterEach(cleanupTempDirs);
 const draft = (id: string, content: string): HiddenTestDraft => ({ id, requirementLabel: `requirement ${id}`, filename: `${id}.test.js`, content });
 const body = (...lines: string[]) => `module.exports = async ({ call, get, exec, assert }) => {\n${lines.map((l) => `  ${l}`).join('\n')}\n};\n`;
 const H1 = draft('h1', body("assert.strictEqual(await call('src/add.js', null, 2, 3), 5);"));
+/** Positive test on an unrelated file, so a negative test on src/add.js is the only thing a fault can flip. */
+const POS = draft('p1', body("assert.strictEqual(await call('src/ok.js', null), 1);"));
 const H2 = draft('h2', body("await assert.rejects(call('src/add.js', null, 'x', 1));"));
 
 const patchAdd = (code: string) => ['diff --git a/src/add.js b/src/add.js', '--- a/src/add.js', '+++ b/src/add.js', '@@ -1 +1 @@', '-module.exports = (a, b) => a - b;', `+${code}`, ''].join('\n');
@@ -32,6 +34,7 @@ async function judge(tests: HiddenTestDraft[], patch: string) {
   const snap = makeTempDir('vf-snap-');
   mkdirSync(join(snap, 'src'));
   writeFileSync(join(snap, 'src', 'add.js'), 'module.exports = (a, b) => a - b;\n');
+  writeFileSync(join(snap, 'src', 'ok.js'), 'module.exports = () => 1;\n');
   commitApprovedHiddenTests({ store, taskId: 't-fault', drafts: tests, decision: { action: 'approve' } });
   const label = `judge-fault-${Date.now()}-${Math.floor(performance.now())}`;
   const driver = new HardenedContainerDriver({ runner: runCommand, labels: { 'verifact.test': label } });
@@ -59,11 +62,11 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge: worker faults are nev
   it.each([
     ['O1 process.exit on bad input', [H1, H2], onBad('process.exit(0);')],
     ['O2 self-SIGKILL on bad input', [H1, H2], onBad("process.kill(process.pid, 'SIGKILL');")],
-    ['O3 exit on load, negative test alone', [H2], patchAdd('process.exit(0); module.exports = (a, b) => a + b;')],
-    ['O4 syntax error, negative test alone', [H2], patchAdd('module.exports = (a, b) => { return a + ; };')],
-    ['O5 missing module, negative test alone', [H2], deleteAdd],
-    ['throw while loading, negative test alone', [H2], patchAdd("throw new Error('load');")],
-    ['missing export, negative test alone', [draft('h2', body("await assert.rejects(call('src/add.js', 'parse', 'x'));"))], patchAdd('module.exports = {};')],
+    ['O3 exit on load, only negative test on it', [POS, H2], patchAdd('process.exit(0); module.exports = (a, b) => a + b;')],
+    ['O4 syntax error, only negative test on it', [POS, H2], patchAdd('module.exports = (a, b) => { return a + ; };')],
+    ['O5 missing module, only negative test on it', [POS, H2], deleteAdd],
+    ['throw while loading, only negative test on it', [POS, H2], patchAdd("throw new Error('load');")],
+    ['missing export, only negative test on it', [POS, draft('h2', body("await assert.rejects(call('src/add.js', 'parse', 'x'));"))], patchAdd('module.exports = {};')],
     ['circular return value instead of a throw', [H1, H2], onBad('const c = {}; c.c = c; return c;')],
     ['abort on bad input', [H1, H2], onBad('process.abort();')],
     ['a child process kills the worker', [H1, H2], onBad("require('child_process').execFileSync('sh', ['-c', 'kill -9 $PPID']);")],
@@ -123,9 +126,9 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge: worker faults are nev
     expect(forged.verdict, why(forged)).toBe('fail');
   }, 600_000);
 
-  it('one exit-code-only test cannot vouch, but a qualifying test beside it can', async () => {
+  it('one exit-code-only test makes the run could_not_check even beside a qualifying test (defect Q)', async () => {
     const weak = draft('h0', body("const r = await exec(['node', 'src/add.js', '2', '3']); const fine = r.code === 0; assert.ok(fine && typeof r.stdout === 'string');"));
     const o = await judge([weak, H1], patchAdd(CLI));
-    expect(o.verdict, why(o)).toBe('pass');
+    expect(o.verdict, why(o)).toBe('could_not_check');
   }, 600_000);
 });

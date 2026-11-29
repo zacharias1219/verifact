@@ -1,4 +1,5 @@
 import type { ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import type { Readable, Writable } from 'node:stream';
 
 /**
@@ -92,16 +93,20 @@ const toHost = (s) => {
 };
 process.stdout.write = (c, ...r) => process.stderr.write(c, ...r);
 const assertLib = require('assert');
-const later = setTimeout, now = Date.now, { randomBytes } = require('crypto');
+const { randomBytes } = require('crypto');
+// Uncurried and null-prototype, so a test that replaces prototype methods cannot weaken the guard.
+const startsWith = Function.prototype.call.bind(String.prototype.startsWith);
 const AssertionErrorType = assertLib.AssertionError;
 ${CODEC}
 const file = realpath(process.argv[2]);
 const runtimeDir = nodePath.dirname(realpath(process.argv[1])) + nodePath.sep;
-let token = null, buf = '', closed = false, protocolError = false, refused = false, assertions = 0, done = false;
+let token = null, control = null, buf = '', closed = false, protocolError = false, refused = false, assertions = 0, done = false;
 // Module guard: the hidden test may load only Node builtins, its own file, and the root-owned runtime, and may
 // not run strings as code (a worker reply could be one). Builtins that execute code are refused too.
-const CODE_RUNNERS = new Set(['child_process', 'cluster', 'inspector', 'module', 'repl', 'test', 'vm', 'wasi', 'worker_threads']);
-const runsCode = (name) => CODE_RUNNERS.has(String(name).replace(/^node:/, '').split('/')[0]);
+const CODE_RUNNERS = Object.create(null);
+for (const n of ['child_process', 'cluster', 'inspector', 'inspector/promises', 'module', 'repl', 'sqlite', 'test', 'test/reporters', 'vm', 'wasi', 'worker_threads']) CODE_RUNNERS[n] = CODE_RUNNERS['node:' + n] = true;
+Object.freeze(CODE_RUNNERS);
+const runsCode = (name) => CODE_RUNNERS[name] === true;
 const refuse = () => {
   refused = true;
   const e = new Error('hidden tests may load only non-executing Node builtins; reach code under test through call/get/exec');
@@ -110,9 +115,9 @@ const refuse = () => {
 };
 const mayLoad = (url) => {
   if (typeof url !== 'string') return false;
-  if (url.startsWith('node:')) return !runsCode(url);
-  if (!url.startsWith('file:')) return false;
-  try { const p = realpath(fileURLToPath(url)); return p === file || p.startsWith(runtimeDir); } catch { return false; }
+  if (startsWith(url, 'node:')) return !runsCode(url);
+  if (!startsWith(url, 'file:')) return false;
+  try { const p = realpath(fileURLToPath(url)); return p === file || startsWith(p, runtimeDir); } catch { return false; }
 };
 const guarded = typeof nodeModule.registerHooks === 'function';
 if (guarded) {
@@ -121,8 +126,8 @@ if (guarded) {
     load(url, context, next) { return mayLoad(url) ? next(url, context) : refuse(); },
   });
   const pin = (o, k, value) => Object.defineProperty(o, k, { value, writable: false, configurable: false });
-  const getBuiltin = process.getBuiltinModule;
-  pin(process, 'getBuiltinModule', (name) => (runsCode(name) ? refuse() : getBuiltin.call(process, name)));
+  const getBuiltin = process.getBuiltinModule.bind(process);
+  pin(process, 'getBuiltinModule', (name) => { const id = '' + name; return runsCode(id) ? refuse() : getBuiltin(id); });
   for (const k of ['dlopen', 'binding', '_linkedBinding', 'execve']) pin(process, k, refuse);
   for (const k of ['registerHooks', 'register']) pin(nodeModule, k, refuse);
   // Compiles exactly one file, once: the hidden test. A reference saved by the test is already spent.
@@ -164,6 +169,8 @@ const exits = [];
 const exec = (cmd, opts) => {
   if (!Array.isArray(cmd) || cmd.length === 0 || !cmd.every((a) => typeof a === 'string')) fault('bad_request');
   const i = exits.push(0) - 1;
+  // Replay: this command is a program that only exits. It is not run, so it leaves no output and no state.
+  if (control !== null && control.exec === i) { exits[i] = control.code; return Promise.resolve({ code: control.code, signal: null, stdout: control.output, stderr: control.output }); }
   return rpc({ op: 'exec', cmd, input: (opts && opts.input) || '', timeoutMs: (opts && opts.timeoutMs) || 60000 }).then((r) => { exits[i] = r && r.code; return r; });
 };
 const counted = (v) => { assertions++; return v; };
@@ -179,22 +186,6 @@ const makeAssert = (lib) => {
 };
 const strictAssert = makeAssert(assertLib.strict);
 const assert = makeAssert(assertLib);
-/**
- * Chief ruling: an exit code alone may never pass a run. Replays a passing test that used exec with every
- * call/get/exec output blanked and only the real exit codes kept. If it still passes, it rests on exit codes.
- * Bounded; a replay that does not finish counts as resting on them (fail closed).
- */
-async function restsOnExitCodes(test, elapsedMs) {
-  if (exits.length === 0) return false;
-  process.on('unhandledRejection', () => undefined);
-  process.on('uncaughtException', () => undefined);
-  let i = 0, n = 0, polling;
-  const polled = new Promise((resolve) => { polling = resolve; });
-  const blank = (v) => { if (++n <= 1000) return Promise.resolve(v); polling(false); return new Promise(() => undefined); };
-  const api = { call: () => blank(undefined), get: () => blank(undefined), exec: () => blank({ code: exits[i++] ?? 0, signal: null, stdout: '', stderr: '' }), assert };
-  const replay = (async () => test(api))().then(() => true, () => false);
-  return Promise.race([replay, polled, new Promise((resolve) => later(resolve, elapsedMs + 2000, true))]);
-}
 const THROWN = Object.assign(Object.create(null), { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError });
 const onReply = (line) => {
   let m; try { m = unpack(line); } catch { protocolError = true; return; }
@@ -214,15 +205,12 @@ async function start() {
     if (!guarded) return finish({ ok: false, category: 'no_module_guard', assertions });
     const test = require(file);
     if (typeof test !== 'function') throw new TypeError('hidden test must export an async function');
-    const started = now();
     await test({ call, get, exec, assert });
-    const elapsed = now() - started;
     await rpc({ op: 'ping' }); // the worker must still be alive when the test ends
     if (refused) return finish({ ok: false, category: 'module_refused', assertions }); // also when the test swallowed it
     if (protocolError) return finish({ ok: false, category: 'protocol_error', assertions });
     if (assertions === 0) return finish({ ok: false, category: 'no_assertions', assertions });
-    const total = assertions;
-    finish({ ok: true, exitCodeOnly: await restsOnExitCodes(test, elapsed), assertions: total });
+    finish({ ok: true, assertions, exits });
   } catch (e) {
     if (refused) return finish({ ok: false, category: 'module_refused', assertions });
     finish({ ok: false, category: e && (e instanceof AssertionErrorType || e.code === 'ERR_ASSERTION') ? 'assertion_failed' : 'error', assertions });
@@ -233,7 +221,7 @@ process.stdin.on('data', (d) => {
   buf += d; let i;
   while ((i = buf.indexOf('\n')) >= 0) {
     const line = buf.slice(0, i); buf = buf.slice(i + 1);
-    if (token === null) { token = line.trim(); start(); } else onReply(line);
+    if (token === null) { token = line.slice(0, 64); control = line.length > 64 ? _parse(line.slice(64)) : null; start(); } else onReply(line);
   }
 });
 process.stdin.on('end', () => {
@@ -264,12 +252,21 @@ export type HarnessStatus = 'pass' | 'assertion_failed' | 'error' | 'timeout';
 export interface HarnessOutcome {
   status: HarnessStatus;
   assertions: number;
-  /** The pass rests on exec exit codes alone, so it cannot vouch for the run. */
-  exitCodeOnly: boolean;
+  /** Harness-reported reason for a failure; null without a valid report. */
+  category: string | null;
+  /** Exit code of each exec, in call order (passing reports only). */
+  exits: number[];
   harnessExit: number | null;
   /** Host-side diagnostics only; never sent to the Builder. */
   harnessStderr: string;
   workerStderr: string;
+}
+
+/** Replay one exec, by call order, as a program that prints `output` and exits with `code`. */
+export interface ExecControl {
+  exec: number;
+  code: number;
+  output: string;
 }
 
 const MAX_CAPTURE = 64 * 1024;
@@ -279,7 +276,7 @@ const MAX_CAPTURE = 64 * 1024;
  * harness stdin. The result comes only from a single `VF-HARNESS-RESULT <token> {...}` line on the
  * harness's own stderr, plus harness exit code 0.
  */
-export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; token: string; timeoutMs: number }): Promise<HarnessOutcome> {
+export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; token: string; timeoutMs: number; control?: ExecControl | null }): Promise<HarnessOutcome> {
   if (!/^[0-9a-f]{64}$/.test(o.token)) throw new Error('harness token must be 64 hex characters');
   let harnessStderr = '';
   let workerStderr = '';
@@ -289,7 +286,7 @@ export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; to
   o.worker.stderr.setEncoding('utf8').on('data', (d: string) => {
     if (workerStderr.length < MAX_CAPTURE) workerStderr += d;
   });
-  o.harness.stdin.write(`${o.token}\n`);
+  o.harness.stdin.write(`${o.token}${o.control ? JSON.stringify(o.control) : ''}\n`);
   // Keep the worker's stdin open when the harness ends, so a worker that exits first did so on its own.
   o.harness.stdout.pipe(o.worker.stdin, { end: false });
   o.worker.stdout.pipe(o.harness.stdin);
@@ -324,18 +321,48 @@ export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; to
   ]);
   clearTimeout(grace);
 
-  const base = { exitCodeOnly: false, harnessExit, harnessStderr: harnessStderr.slice(-4000), workerStderr: workerStderr.slice(-4000) };
+  const base = { category: null as string | null, exits: [] as number[], harnessExit, harnessStderr: harnessStderr.slice(-4000), workerStderr: workerStderr.slice(-4000) };
   if (timedOut) return { status: 'timeout', assertions: 0, ...base };
   const lines = harnessStderr.split(/\r?\n/).filter((l) => l.startsWith(`VF-HARNESS-RESULT ${o.token} `));
   if (lines.length !== 1) return { status: 'error', assertions: 0, ...base };
   if (workerGone) return { status: 'error', assertions: 0, ...base };
-  let r: { ok?: unknown; assertions?: unknown; category?: unknown; exitCodeOnly?: unknown };
+  let r: { ok?: unknown; assertions?: unknown; category?: unknown; exits?: unknown };
   try {
     r = JSON.parse(lines[0]!.slice(`VF-HARNESS-RESULT ${o.token} `.length)) as typeof r;
   } catch {
     return { status: 'error', assertions: 0, ...base };
   }
   const assertions = Number.isSafeInteger(r.assertions) ? (r.assertions as number) : 0;
-  if (r.ok === true && assertions > 0 && harnessExit === 0) return { status: 'pass', assertions, ...base, exitCodeOnly: r.exitCodeOnly !== false };
-  return { status: r.category === 'assertion_failed' ? 'assertion_failed' : 'error', assertions, ...base };
+  const exits = Array.isArray(r.exits) && r.exits.every((c) => Number.isSafeInteger(c)) ? (r.exits as number[]) : null;
+  if (r.ok === true && assertions > 0 && harnessExit === 0 && exits !== null) return { status: 'pass', assertions, ...base, exits };
+  const category = typeof r.category === 'string' ? r.category : null;
+  return { status: category === 'assertion_failed' ? 'assertion_failed' : 'error', assertions, ...base, category };
+}
+
+/** Replay endings that show the test used what the command produced: it asserted, threw, or missed its state. */
+const EVIDENCE = new Set(['assertion_failed', 'error', 'no_assertions', 'load_failed', 'bad_target', 'exec_failed']);
+
+/**
+ * Chief ruling on QA defect Q: an exit code carries no evidence. For each exec of a passing test, replay the test
+ * with that command replaced by a program that only exits with the same code, printing nothing and then a random
+ * line. If the test still passes either way and does depend on the code, the code was its only evidence.
+ * Fails closed: an unrepeatable test, a crash, a timeout, or a missing report counts as resting on exit codes.
+ */
+export async function restsOnExitCodes(exits: readonly number[], replay: (control: ExecControl | null) => Promise<HarnessOutcome>): Promise<boolean> {
+  if (exits.length === 0) return false;
+  const run = async (exec: number, code: number, output: string): Promise<'pass' | 'evidence' | 'unknown'> => {
+    const r = await replay({ exec, code, output });
+    if (r.status === 'pass') return 'pass';
+    return r.category !== null && EVIDENCE.has(r.category) ? 'evidence' : 'unknown';
+  };
+  for (const [i, code] of exits.entries()) {
+    const blank = await run(i, code, '');
+    if (blank === 'evidence') continue;
+    const noise = blank === 'pass' ? await run(i, code, `vf-${randomBytes(8).toString('hex')}`) : 'unknown';
+    if (noise === 'evidence') continue;
+    if (noise === 'unknown') return true;
+    for (const other of [code === 0 ? 1 : 0, code === 213 ? 214 : 213]) if ((await run(i, other, '')) !== 'pass') return true;
+  }
+  // Last, so behaviour that changes as the run goes on cannot pass for evidence.
+  return (await replay(null)).status !== 'pass';
 }

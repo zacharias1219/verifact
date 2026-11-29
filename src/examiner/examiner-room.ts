@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { canonicalize } from '../crypto/canonical-json.js';
 import { VfError } from '../errors.js';
+import { checksAnExitCode, checksOnlyExitCodes, lacksPositiveAssertion } from './draft-screen.js';
 import { assertTaskId } from '../records/record-bundle.js';
 import { PREP_IMAGES } from '../rooms/images.js';
 import type { RoomDriver, RoomHandle } from '../rooms/types.js';
@@ -39,92 +40,87 @@ const MAX_TESTS = 50;
 const MAX_CONTENT = 256 * 1024;
 const DIRECT_WORKSPACE_LOAD = /(?:\brequire\s*\(|\bimport\s*\(|\bfrom\s+)\s*['"`][^'"`]*\bworkspace\b/;
 
-/** Text of each `assert(...)` / `assert.x(...)` argument list. */
-function assertionArgs(code: string): string[] {
-  const out: string[] = [];
-  for (const m of code.matchAll(/\bassert\b(?:\.\w+)*\s*\(/g)) {
-    const start = m.index + m[0].length;
-    let depth = 1;
-    let quote = '';
-    let i = start;
-    for (; i < code.length && depth > 0; i++) {
-      const c = code[i]!;
-      if (quote) {
-        if (c === '\\') i++;
-        else if (c === quote) quote = '';
-      } else if (c === '"' || c === "'" || c === '`') quote = c;
-      else if (c === '(') depth++;
-      else if (c === ')') depth--;
-    }
-    out.push(code.slice(start, i - 1));
-  }
-  return out;
-}
-
-const USES_EXEC = /\bexec\s*\(/;
-const READS_CODE = /\b(?:code|exitCode|status|signal)\b/;
-const READS_OUTPUT = /\bstd(?:out|err)\b|\b(?:call|get)\s*\(/;
-const withoutComments = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|[^:'"`\\])\/\/[^\n]*/g, '$1');
-
-/**
- * Early, readable refusal of exit-code-only tests. Text-based: the Judge also replays every passing exec test
- * with blank output, which is what stops a disguised one from vouching for a run.
- */
-function checksOnlyExitCode(content: string): boolean {
-  const code = withoutComments(content);
-  if (!USES_EXEC.test(code)) return false;
-  if (!READS_OUTPUT.test(code)) return true;
-  const asserts = assertionArgs(code);
-  return asserts.length > 0 && asserts.every((a) => READS_CODE.test(a) && !READS_OUTPUT.test(a));
-}
-
 /** Notes for the human reviewer, shown with the drafts at the approval gate. */
 export function reviewWarnings(drafts: readonly HiddenTestDraft[]): string[] {
   return drafts
-    .filter((d) => {
-      const code = withoutComments(d.content);
-      return USES_EXEC.test(code) && READS_CODE.test(code);
-    })
-    .map((d) => `${d.id}: checks an exec exit code. Confirm it also asserts on output or state: code that only exits with that code would satisfy the exit-code check.`);
+    .filter((d) => checksAnExitCode(d.content))
+    .map((d) => `${d.id}: checks an exec exit code, which carries no evidence. Confirm every such command also has its output or resulting state asserted, or the run ends as could_not_check.`);
 }
 
-/** Strict validation of drafted (or human-edited) hidden tests. */
-export function validateDrafts(input: unknown): HiddenTestDraft[] {
+export interface RejectedDraft {
+  id: string;
+  reason: string;
+}
+
+/** Check every draft on its own: a bad one is rejected with a reason and never discards the others. */
+export function screenDrafts(input: unknown): { drafts: HiddenTestDraft[]; rejected: RejectedDraft[] } {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) throw new VfError('invalid hidden test draft: expected an object with a "tests" array');
+  const tests = (input as { tests?: unknown }).tests;
+  if (!Array.isArray(tests) || tests.length === 0 || tests.length > MAX_TESTS) throw new VfError(`invalid hidden test draft: expected 1 to ${MAX_TESTS} tests`);
+  const count = (pick: (t: Record<string, unknown>) => unknown) => {
+    const n = new Map<string, number>();
+    for (const t of tests as unknown[]) {
+      const v = typeof t === 'object' && t !== null ? pick(t as Record<string, unknown>) : undefined;
+      if (typeof v === 'string') n.set(v.toLowerCase(), (n.get(v.toLowerCase()) ?? 0) + 1);
+    }
+    return n;
+  };
+  // Duplicates are ambiguous about which draft is meant, so the whole set is refused.
+  for (const [what, n] of [['id', count((t) => t.id)], ['filename', count((t) => t.filename)]] as const) {
+    for (const [v, c] of n) if (c > 1) throw new VfError(`invalid hidden test draft: duplicated ${what} ${JSON.stringify(v.slice(0, 80))}`);
+  }
+  const drafts: HiddenTestDraft[] = [];
+  const rejected: RejectedDraft[] = [];
+  (tests as unknown[]).forEach((t, i) => {
+    try {
+      drafts.push(checkDraft(t, i));
+    } catch (e) {
+      const id = typeof t === 'object' && t !== null ? (t as { id?: unknown }).id : undefined;
+      rejected.push({ id: typeof id === 'string' && ID_RE.test(id) ? id : `#${i}`, reason: (e as Error).message });
+    }
+  });
+  return { drafts, rejected };
+}
+
+function checkDraft(t: unknown, i: number): HiddenTestDraft {
   const bad = (why: string): never => {
     throw new VfError(`invalid hidden test draft: ${why}`);
   };
-  if (typeof input !== 'object' || input === null || Array.isArray(input)) bad('expected an object with a "tests" array');
-  const tests = (input as { tests?: unknown }).tests;
-  if (!Array.isArray(tests) || tests.length === 0 || tests.length > MAX_TESTS) bad(`expected 1 to ${MAX_TESTS} tests`);
-  const ids = new Set<string>();
-  const files = new Set<string>();
-  return (tests as unknown[]).map((t, i) => {
-    if (typeof t !== 'object' || t === null || Array.isArray(t)) bad(`test ${i} is not an object`);
-    const o = t as Record<string, unknown>;
-    if (Object.keys(o).sort().join(',') !== DRAFT_KEYS.join(',')) bad(`test ${i} must have exactly ${DRAFT_KEYS.join(', ')}`);
-    if (typeof o.id !== 'string' || !ID_RE.test(o.id) || ids.has(o.id)) bad(`test ${i} id is invalid or duplicated`);
-    // eslint-disable-next-line no-control-regex
-    if (typeof o.requirementLabel !== 'string' || o.requirementLabel.trim() === '' || o.requirementLabel.length > 200 || /[\x00-\x1f\x7f]/.test(o.requirementLabel)) {
-      bad(`test ${i} requirementLabel must be 1-200 printable characters on one line`);
-    }
-    if (typeof o.filename !== 'string' || o.filename.length > 128 || o.filename.split('/').some((s) => s.startsWith('.'))) bad(`test ${i} filename is invalid`);
-    let filename = '';
-    try {
-      filename = safePath(o.filename as string);
-    } catch {
-      bad(`test ${i} filename is not a safe relative path`);
-    }
-    if (!/\.c?js$/.test(filename)) bad(`test ${i} filename must end in .js or .cjs (hidden tests are harness modules)`);
-    if (files.has(filename.toLowerCase())) bad(`test ${i} filename is duplicated`);
-    if (typeof o.content !== 'string' || o.content.trim() === '' || Buffer.byteLength(o.content) > MAX_CONTENT) bad(`test ${i} content must be a non-empty string up to 256 KB`);
-    // QA PR #4 defect N: code under test must run only in the worker. /workspace is also unreadable to the
-    // harness user, so this check is an early, readable refusal rather than the security boundary.
-    if (DIRECT_WORKSPACE_LOAD.test(o.content as string)) bad(`test ${i} loads repo code directly; reach it through call/get/exec instead of require/import of /workspace`);
-    if (checksOnlyExitCode(o.content as string)) bad(`test ${i} only checks an exec exit code; also assert on its stdout or stderr, or on state read through call/get`);
-    ids.add(o.id as string);
-    files.add(filename.toLowerCase());
-    return { id: o.id as string, requirementLabel: o.requirementLabel as string, filename, content: o.content as string };
-  });
+  if (typeof t !== 'object' || t === null || Array.isArray(t)) bad(`test ${i} is not an object`);
+  const o = t as Record<string, unknown>;
+  if (Object.keys(o).sort().join(',') !== DRAFT_KEYS.join(',')) bad(`test ${i} must have exactly ${DRAFT_KEYS.join(', ')}`);
+  if (typeof o.id !== 'string' || !ID_RE.test(o.id)) bad(`test ${i} id is invalid`);
+  // eslint-disable-next-line no-control-regex
+  if (typeof o.requirementLabel !== 'string' || o.requirementLabel.trim() === '' || o.requirementLabel.length > 200 || /[\x00-\x1f\x7f]/.test(o.requirementLabel)) {
+    bad(`test ${i} requirementLabel must be 1-200 printable characters on one line`);
+  }
+  if (typeof o.filename !== 'string' || o.filename.length > 128 || o.filename.split('/').some((s) => s.startsWith('.'))) bad(`test ${i} filename is invalid`);
+  let filename = '';
+  try {
+    filename = safePath(o.filename as string);
+  } catch {
+    bad(`test ${i} filename is not a safe relative path`);
+  }
+  if (!/\.c?js$/.test(filename)) bad(`test ${i} filename must end in .js or .cjs (hidden tests are harness modules)`);
+  if (typeof o.content !== 'string' || o.content.trim() === '' || Buffer.byteLength(o.content) > MAX_CONTENT) bad(`test ${i} content must be a non-empty string up to 256 KB`);
+  // QA PR #4 defect N: code under test must run only in the worker. /workspace is also unreadable to the
+  // harness user, so this check is an early, readable refusal rather than the security boundary.
+  if (DIRECT_WORKSPACE_LOAD.test(o.content as string)) bad(`test ${i} loads repo code directly; reach it through call/get/exec instead of require/import of /workspace`);
+  if (checksOnlyExitCodes(o.content as string)) bad(`test ${i} only checks an exec exit code; also assert on its stdout or stderr, or on state read through call/get`);
+  return { id: o.id as string, requirementLabel: o.requirementLabel as string, filename, content: o.content as string };
+}
+
+/** Valid drafts of the set. Throws when none is left, or when the set has no positive assertion. */
+export function validateDrafts(input: unknown): HiddenTestDraft[] {
+  return requireUsable(screenDrafts(input));
+}
+
+function requireUsable(s: { drafts: HiddenTestDraft[]; rejected: RejectedDraft[] }): HiddenTestDraft[] {
+  if (s.drafts.length === 0) throw new VfError(s.rejected.map((r) => r.reason).join('; '));
+  if (lacksPositiveAssertion(s.drafts.map((d) => d.content))) {
+    throw new VfError('invalid hidden test draft: the suite has no positive assertion; add at least one test that a missing feature cannot satisfy');
+  }
+  return s.drafts;
 }
 
 /** Deterministic adapter for tests and demos: the room prints the given drafts. */
@@ -150,10 +146,12 @@ const CLAUDE_PROMPT = (taskFile: string, workspace: string) =>
     'call(modulePath, exportName|null, ...args) calls code under test (paths relative to the repo root) in a separate process;',
     'get(modulePath, exportName) reads an exported value; exec(argv, {input}) runs a command in the repo and returns {code, stdout, stderr};',
     'assert is node:assert. The test passes only if it completes and makes at least one assertion. Tests run offline.',
-    'An exit code alone never counts: any test that checks an exec exit code must also assert on its stdout or stderr, or on state read through call/get.',
+    'Include at least one positive test per requirement: one that only a working implementation can satisfy. Tests that only expect errors are not enough.',
+    'An exit code carries no evidence: for every exec whose exit code you check, also assert that command\'s stdout or stderr, or state it produced (read through call/get).',
+    'Each test starts from a clean copy of the patched repository and an empty /tmp; run any build step it needs itself through exec.',
     'For errors, assert the error itself, such as assert.rejects(call(...), { name: "RangeError" }). Only an error thrown by the called function is a rejection;',
     'a crash, process.exit, a module that does not load, a missing export, or a command that cannot run or is killed fails the test. Use get to check that an export is absent.',
-    'Do not require or import repository files, packages, or code-running builtins (node:test, vm, child_process, worker_threads, module, cluster, inspector, repl, wasi), and do not eval: those fail the test.',
+    'Do not require or import repository files, packages, or code-running builtins (node:test, vm, child_process, worker_threads, module, cluster, inspector, repl, sqlite, wasi), and do not eval: those fail the test.',
   ].join('\n');
 
 /**
@@ -205,7 +203,7 @@ export async function draftHiddenTests(o: {
   adapter: ExaminerAdapter;
   image?: string;
   timeoutMs: number;
-}): Promise<{ drafts: HiddenTestDraft[]; adapter: string; warnings: string[] }> {
+}): Promise<{ drafts: HiddenTestDraft[]; rejected: RejectedDraft[]; adapter: string; warnings: string[] }> {
   if (o.snapshot.verdict !== 'ok') throw new VfError('examiner needs a snapshot that passed the pre-copy secret gate');
   if (o.task.trim() === '') throw new VfError('task description is empty');
   const stage = mkdtempSync(join(tmpdir(), 'vf-examiner-'));
@@ -220,8 +218,9 @@ export async function draftHiddenTests(o: {
     await o.driver.copyIn(room, taskDir, '/verifact-task');
     const r = await o.driver.run(room, o.adapter.command({ taskFile: '/verifact-task/task.md', workspace: '/workspace' }), { timeoutMs: o.timeoutMs, workdir: '/workspace' });
     if (r.timedOut || r.exitCode !== 0) throw new VfError(`examiner ${o.adapter.name} ${r.timedOut ? 'timed out' : `exited ${r.exitCode}`}`);
-    const drafts = validateDrafts(o.adapter.parse(r.stdout));
-    return { drafts, adapter: o.adapter.name, warnings: reviewWarnings(drafts) };
+    const screened = screenDrafts(o.adapter.parse(r.stdout));
+    const drafts = requireUsable(screened);
+    return { drafts, rejected: screened.rejected, adapter: o.adapter.name, warnings: reviewWarnings(drafts) };
   } finally {
     o.proxy.revokeToken(token);
     if (room) await o.driver.destroy(room);
@@ -259,7 +258,10 @@ export function commitApprovedHiddenTests(o: {
     throw new VfError('an explicit human approval decision (approve, approve_with_edits, or reject) is required');
   }
   if (d.action === 'reject') return { status: 'rejected' };
-  const tests = validateDrafts({ tests: d.action === 'approve_with_edits' ? d.tests : o.drafts });
+  // What the human approved is committed as a whole or not at all: never a silently smaller set.
+  const screened = screenDrafts({ tests: d.action === 'approve_with_edits' ? d.tests : o.drafts });
+  if (screened.rejected.length > 0) throw new VfError(screened.rejected.map((r) => `${r.id}: ${r.reason}`).join('; '));
+  const tests = requireUsable(screened);
   const dest = join(o.store.dirs.hiddenTests, o.taskId);
   if (existsSync(dest)) throw new VfError(`hidden tests for ${o.taskId} already exist; suites are write-once`);
 

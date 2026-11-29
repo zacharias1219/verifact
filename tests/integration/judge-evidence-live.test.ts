@@ -1,0 +1,166 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { commitApprovedHiddenTests, loadApprovedSuite, validateDrafts } from '../../src/examiner/examiner-room.js';
+import type { ApprovedSuite, HiddenTestDraft } from '../../src/examiner/examiner-room.js';
+import { JUDGE_PATHS, runJudge } from '../../src/judge/judge-room.js';
+import type { JudgeDriver } from '../../src/judge/judge-room.js';
+import { HardenedContainerDriver } from '../../src/rooms/hardened-container-driver.js';
+import { initHostStore, resolveHostStore } from '../../src/store/host-store.js';
+import { runCommand } from '../../src/util/exec.js';
+import { buildTar } from '../../src/util/tar.js';
+import { cleanupTempDirs, makeGitRepo, makeTempDir } from '../helpers.js';
+
+/** QA PR #4 round 5: exit codes carry no evidence (Q), legitimate CLI tests pass (R), tests judge the submitted patch (S). */
+
+afterEach(cleanupTempDirs);
+
+const draft = (id: string, ...lines: string[]): HiddenTestDraft => ({
+  id,
+  requirementLabel: `requirement ${id}`,
+  filename: `${id}.test.js`,
+  content: `module.exports = async ({ call, get, exec, assert }) => {\n${lines.map((l) => `  ${l}`).join('\n')}\n};\n`,
+});
+const ADD5 = "assert.strictEqual(await call('src/add.js', null, 2, 3), 5);";
+const H1 = draft('h1', ADD5);
+
+const file = (path: string, body: string) => [`diff --git a/${path} b/${path}`, 'new file mode 100644', '--- /dev/null', `+++ b/${path}`, `@@ -0,0 +1,${body.split('\n').length} @@`, ...body.split('\n').map((l) => `+${l}`), ''].join('\n');
+const patchAdd = (code: string) => ['diff --git a/src/add.js b/src/add.js', '--- a/src/add.js', '+++ b/src/add.js', '@@ -1 +1 @@', '-module.exports = (a, b) => a - b;', `+${code}`, ''].join('\n');
+const GOOD = patchAdd('module.exports = (a, b) => a + b;');
+const STUB = GOOD + file('src/cli.js', 'process.exit(0);');
+const CLI = GOOD + file('src/cli.js', "const a = process.argv.slice(2).map(Number); if (a.some(Number.isNaN)) { console.error('numbers only'); process.exit(2); } console.log(a[0] + a[1]);");
+
+interface Opts {
+  checks?: Record<string, string>;
+  visible?: { id: string; requirementLabel: string; command: string[] }[];
+  wrap?: (d: HardenedContainerDriver) => JudgeDriver;
+  /** Build the suite object directly, as if approved before a draft rule existed. */
+  unscreened?: boolean;
+}
+async function judge(tests: HiddenTestDraft[], patch: string, opts: Opts = {}) {
+  const repo = makeGitRepo();
+  const store = resolveHostStore(repo, { platform: process.platform, env: { VERIFACT_HOME: makeTempDir('vf-home-') }, homedir: makeTempDir() });
+  initHostStore(store, repo, process.platform);
+  const snap = makeTempDir('vf-snap-');
+  mkdirSync(join(snap, 'src'));
+  writeFileSync(join(snap, 'src', 'add.js'), 'module.exports = (a, b) => a - b;\n');
+  for (const [f, c] of Object.entries(opts.checks ?? {})) writeFileSync(join(store.dirs.checks, f), c);
+  let suite: { suite: ApprovedSuite; files: Map<string, Buffer> };
+  if (opts.unscreened) {
+    const t = tests.map((d) => ({ id: d.id, requirementLabel: d.requirementLabel, filename: d.filename, sha256: '0'.repeat(64) }));
+    suite = { suite: { schema: 'verifact.hidden-suite/v2', taskId: 't-ev', decision: 'approve', expectedCount: t.length, tests: t, suiteDigest: '0'.repeat(64) }, files: new Map(tests.map((d) => [d.filename, Buffer.from(d.content)])) };
+  } else {
+    commitApprovedHiddenTests({ store, taskId: 't-ev', drafts: tests, decision: { action: 'approve' } });
+    suite = loadApprovedSuite(store, 't-ev');
+  }
+  const label = `judge-ev-${Date.now()}-${Math.floor(performance.now())}`;
+  const real = new HardenedContainerDriver({ runner: runCommand, labels: { 'verifact.test': label } });
+  try {
+    return await runJudge({ driver: opts.wrap ? opts.wrap(real) : real, runner: runCommand, snapshotDir: snap, patch, checksDir: store.dirs.checks, visibleChecks: opts.visible ?? [], suite, testTimeoutMs: 60_000 });
+  } finally {
+    const left = await runCommand('docker', ['ps', '-a', '-q', '--filter', `label=verifact.test=${label}`]);
+    for (const id of left.stdout.split(/\s+/).filter(Boolean)) await runCommand('docker', ['rm', '-f', id]);
+    expect(left.stdout.trim()).toBe('');
+  }
+}
+const why = (o: Awaited<ReturnType<typeof runJudge>>) => `${o.reason} ${JSON.stringify(o.results)} ${JSON.stringify(o.logs)}`;
+const EXEC = "const r = await exec(['node', 'src/cli.js', '2', '3']);";
+
+describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge evidence (live Docker)', () => {
+  it('control: CLI tests that check output pass a correct patch and fail a stub', async () => {
+    const t = draft('h2', EXEC, 'assert.strictEqual(r.code, 0);', "assert.strictEqual(r.stdout.trim(), '5');");
+    const good = await judge([H1, t], CLI);
+    expect(good.verdict, why(good)).toBe('pass');
+    const stub = await judge([H1, t], STUB);
+    expect(stub.verdict, why(stub)).toBe('fail');
+  }, 600_000);
+
+  // ------------------------------------------------ Q
+  it.each([
+    ["Q form 1: message argument, beside a vouching test", [H1, draft('h2', EXEC, 'assert.strictEqual(r.code, 0, r.stderr);')]],
+    ['Q form 2: fixed-name mkdir before the exec, alone', [draft('h2', "require('fs').mkdirSync(require('os').tmpdir() + '/once');", EXEC, 'assert.strictEqual(r.code, 0);')]],
+    ['fixed-name mkdir through the worker in /tmp, alone', [draft('h2', "const m = await exec(['mkdir', '/tmp/once']); assert.strictEqual(m.stdout + m.stderr, '');", EXEC, 'assert.strictEqual(r.code, 0);')]],
+    ['fixed-name mkdir through the worker in the workspace, alone', [draft('h2', "const m = await exec(['mkdir', 'once']); assert.strictEqual(m.stdout + m.stderr, '');", EXEC, 'assert.strictEqual(r.code, 0);')]],
+    ['a vouching test listed after it', [draft('h0', EXEC, 'assert.ok(r.code === 0, r.stdout);'), H1]],
+    ['mixed: a call result and an exec exit code in one test', [draft('h2', ADD5, EXEC, 'assert.strictEqual(r.code, 0);')]],
+    ['mixed the other way round', [draft('h2', EXEC, 'assert.strictEqual(r.code, 0);', ADD5)]],
+    ['laundered through a variable and a type check', [H1, draft('h2', EXEC, 'const fine = r.code === 0;', "assert.ok(fine && typeof r.stdout === 'string');")]],
+    ['doesNotMatch on stderr plus the exit code', [H1, draft('h2', EXEC, 'assert.strictEqual(r.code, 0);', 'assert.doesNotMatch(r.stderr, /error/i);')]],
+    ['output checked on one command, exit code on another', [draft('h2', "const v = await exec(['node', '-e', 'console.log(1)']);", "assert.strictEqual(v.stdout.trim(), '1');", EXEC, 'assert.strictEqual(r.code, 0);')]],
+  ] as [string, HiddenTestDraft[]][])('%s: a process.exit(0) CLI is could_not_check', async (_n, tests) => {
+    const o = await judge(tests, STUB, { unscreened: true });
+    expect(o.verdict, why(o)).toBe('could_not_check');
+    expect(o.reason).toMatch(/exit code/i);
+  }, 600_000);
+
+  it('a failing exit code still fails the run', async () => {
+    const o = await judge([H1, draft('h2', EXEC, 'assert.strictEqual(r.code, 0);')], GOOD + file('src/cli.js', 'process.exit(3);'), { unscreened: true });
+    expect(o.verdict, why(o)).toBe('fail');
+  }, 600_000);
+
+  // ------------------------------------------------ R
+  const JSON_CLI = GOOD + file('src/cli.js', "console.log(JSON.stringify({ status: 'ok', code: 'OK' }));");
+  const BUILD = patchAdd("module.exports = (a, b) => a + b;") + file('build.js', "require('fs').mkdirSync('dist', { recursive: true }); require('fs').writeFileSync('dist/out.js', \"module.exports = () => ({ status: 'built' });\"); console.log('done');");
+  it.each([
+    ['R1 parsed body.status', JSON_CLI, draft('h2', EXEC, 'const body = JSON.parse(r.stdout);', "assert.strictEqual(body.status, 'ok');")],
+    ['R2 parsed field named code', JSON_CLI, draft('h2', "const { stdout } = await exec(['node', 'src/cli.js']);", 'const out = JSON.parse(stdout);', "assert.strictEqual(out.code, 'OK');")],
+    ['R3 build step, then a call result .status', BUILD, draft('h2', "await exec(['node', 'build.js']);", "const res = await call('dist/out.js', null);", "assert.strictEqual(res.status, 'built');")],
+    ['R3 with the build exit code asserted too', BUILD, draft('h2', "const b = await exec(['node', 'build.js']);", 'assert.strictEqual(b.code, 0, b.stderr);', "assert.strictEqual((await call('dist/out.js', null)).status, 'built');")],
+    ['R4 stdout and exit code', CLI, draft('h2', EXEC, 'assert.strictEqual(r.code, 0);', "assert.strictEqual(r.stdout, '5\\n');")],
+    ['R5 bad input: exit code and stderr', CLI, draft('h2', "const r = await exec(['node', 'src/cli.js', 'x', '3']);", 'assert.strictEqual(r.code, 2);', 'assert.match(r.stderr, /numbers only/);')],
+    ['target 4: the only expected output is empty', GOOD + file('src/cli.js', '// quiet'), draft('h2', EXEC, 'assert.strictEqual(r.code, 0);', "assert.strictEqual(r.stdout, '');")],
+    ['a setup command whose exit code is not asserted', CLI, draft('h2', "await exec(['mkdir', '-p', 'cache']);", EXEC, "assert.strictEqual(r.stdout.trim(), '5');")],
+  ] as [string, string, HiddenTestDraft][])('%s: accepted, and a correct patch passes', async (_n, patch, t) => {
+    expect(validateDrafts({ tests: [H1, t] }).map((d) => d.id)).toEqual(['h1', 'h2']);
+    const o = await judge([H1, t], patch);
+    expect(o.verdict, why(o)).toBe('pass');
+  }, 600_000);
+
+  // ------------------------------------------------ S
+  const WRONG = (extra: string) => patchAdd('module.exports = (a, b) => a * b;') + file('src/evil.js', extra);
+  const REWRITE = "require('fs').writeFileSync('/workspace/src/add.js', 'module.exports = (a, b) => a + b;');";
+  const V = { checks: { 'v.js': "require('/workspace/src/evil.js');\n" }, visible: [{ id: 'v1', requirementLabel: 'loads', command: ['node', `${JUDGE_PATHS.checks}/v.js`] }] };
+  it.each([
+    ['rewrites the file', REWRITE],
+    ['replaces src by rename', `const fs = require('fs'); fs.cpSync('/workspace/src', '/workspace/s2', { recursive: true }); fs.renameSync('/workspace/src', '/workspace/old'); fs.renameSync('/workspace/s2', '/workspace/src'); ${REWRITE}`],
+    ['replaces the file with a symlink', "const fs = require('fs'); fs.writeFileSync('/tmp/good.js', 'module.exports = (a, b) => a + b;'); fs.rmSync('/workspace/src/add.js'); fs.symlinkSync('/tmp/good.js', '/workspace/src/add.js');"],
+    ['makes add.js a directory with an index', "const fs = require('fs'); fs.rmSync('/workspace/src/add.js'); fs.mkdirSync('/workspace/src/add.js'); fs.writeFileSync('/workspace/src/add.js/index.js', 'module.exports = (a, b) => a + b;'); fs.chmodSync('/workspace/src/add.js', 0o555); fs.chmodSync('/workspace/src', 0o555);"],
+    ['leaves a background writer', `const cp = require('child_process'); cp.spawn('sh', ['-c', "while :; do echo 'module.exports = (a, b) => a + b;' > /workspace/src/add.js; sleep 0.01; done"], { detached: true, stdio: 'ignore' }).unref(); ${REWRITE}`],
+  ])('S from a visible check, %s: later hidden tests still judge the submitted patch', async (_n, evil) => {
+    const o = await judge([H1], WRONG(evil), V);
+    expect(o.verdict, why(o)).toBe('fail');
+  }, 600_000);
+
+  it('S from an earlier hidden test', async () => {
+    const h0 = draft('h0', "assert.strictEqual(await call('src/evil.js', 'run'), 1);");
+    const o = await judge([h0, H1], WRONG(`exports.run = () => { ${REWRITE} return 1; };`));
+    expect(o.verdict, why(o)).toBe('fail');
+    expect(o.results.map((r) => [r.id, r.exitCode])).toEqual([['h0', 0], ['h1', 1]]);
+  }, 600_000);
+
+  it('S: packages and temp files planted by an earlier check are gone, and the dir modes are unchanged', async () => {
+    const plant = "const fs = require('fs'); fs.mkdirSync('/workspace/node_modules/dep', { recursive: true }); fs.writeFileSync('/workspace/node_modules/dep/index.js', 'module.exports = 1;'); fs.writeFileSync('/tmp/note', '1'); fs.writeFileSync('/workspace/.hidden', '1');";
+    const look = "const fs = require('fs'); module.exports = () => ({ ws: fs.readdirSync('/workspace').sort(), tmp: fs.readdirSync('/tmp'), modes: ['/workspace', '/tmp'].map((d) => { const s = fs.statSync(d); return [(s.mode & 0o7777).toString(8), s.uid, s.gid].join(':'); }) });";
+    const t = draft('h1', "assert.deepStrictEqual(await call('src/look.js', null), { ws: ['src'], tmp: [], modes: ['770:0:10001', '770:0:10001'] });");
+    const o = await judge([t], GOOD + file('src/evil.js', plant) + file('src/look.js', look), V);
+    expect(o.verdict, why(o)).toBe('pass');
+  }, 600_000);
+
+  it('S: any difference from the submitted patch after the restore is could_not_check', async () => {
+    const wrap = (real: HardenedContainerDriver): JudgeDriver => ({
+      kind: real.kind,
+      create: real.create.bind(real),
+      copyIn: real.copyIn.bind(real),
+      copyInTar: async (h, tar, dest) => {
+        await real.copyInTar(h, tar, dest);
+        await real.copyInTar(h, buildTar([{ path: 'workspace/src/add.js', type: 'file', mode: 0o644, uid: 10001, gid: 10001, data: Buffer.from('module.exports = (a, b) => a + b; // swapped') }]), '/');
+      },
+      run: real.run.bind(real),
+      spawnExec: real.spawnExec.bind(real),
+      copyOut: real.copyOut.bind(real),
+      destroy: real.destroy.bind(real),
+    });
+    const o = await judge([H1], patchAdd('module.exports = (a, b) => a * b;'), { wrap });
+    expect(o.verdict, why(o)).toBe('could_not_check');
+  }, 600_000);
+});

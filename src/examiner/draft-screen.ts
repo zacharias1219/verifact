@@ -1,0 +1,145 @@
+/**
+ * Early, readable screening of hidden test drafts (QA PR #4 defects Q and R). Text-based and deliberately
+ * narrow: a draft is refused only when every assertion checks an exec exit code itself. The Judge's replay of
+ * each exec is what decides at run time; this only spares the reviewer a test that could never count.
+ */
+
+/** Blank out strings, templates, regular expressions, and comments, so only code structure remains. */
+function maskLiterals(src: string): string {
+  const s = src.replace(/\[\s*(['"])(code|signal|stderr|stdout)\1\s*\]/g, '.$2');
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    const next = s[i + 1];
+    if (c === '/' && next === '/') {
+      while (i < s.length && s[i] !== '\n') i++;
+      out += '\n';
+    } else if (c === '/' && next === '*') {
+      const end = s.indexOf('*/', i + 2);
+      i = end === -1 ? s.length : end + 1;
+      out += ' ';
+    } else if (c === '"' || c === "'" || c === '`') {
+      for (i++; i < s.length && s[i] !== c; i++) if (s[i] === '\\') i++;
+      out += '""';
+    } else if (c === '/' && /(^|[(,=:[!&|?{};+\-*%<>~^]|\breturn|\btypeof)\s*$/.test(out)) {
+      let inClass = false;
+      for (i++; i < s.length && (inClass || s[i] !== '/') && s[i] !== '\n'; i++) {
+        if (s[i] === '\\') i++;
+        else if (s[i] === '[') inClass = true;
+        else if (s[i] === ']') inClass = false;
+      }
+      while (/[a-z]/.test(s[i + 1] ?? '')) i++;
+      out += '""';
+    } else out += c;
+  }
+  return out;
+}
+
+/** Index just past the parenthesis that closes the one at `open`, or -1. */
+function closeParen(s: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < s.length; i++) {
+    if (s[i] === '(') depth++;
+    else if (s[i] === ')' && --depth === 0) return i + 1;
+  }
+  return -1;
+}
+
+function splitArgs(s: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    if ('([{'.includes(s[i]!)) depth++;
+    else if (')]}'.includes(s[i]!)) depth--;
+    else if (s[i] === ',' && depth === 0) {
+      out.push(s.slice(start, i));
+      start = i + 1;
+    }
+  }
+  out.push(s.slice(start));
+  return out.map((a) => a.trim()).filter((a) => a !== '');
+}
+
+const LITERAL = /^(?:[\s\d.()!=<>&|?:+\-*%,"]|\b(?:true|false|null|undefined|Number|String|Boolean|typeof)\b)*$/;
+const isLiteral = (e: string) => LITERAL.test(e);
+/** An expression made of `token` and literals only. */
+const isOnly = (token: string, e: string) => e.includes(token) && isLiteral(e.split(token).join(' '));
+
+interface Assertion {
+  method: string;
+  values: string[];
+}
+
+/** Assertions with exec exit codes rewritten to CODE__ and exec stderr to ERR__, message arguments dropped. */
+function assertionsOf(content: string): { usesExec: boolean; assertions: Assertion[] } {
+  let code = maskLiterals(content);
+  const usesExec = /\bexec\s*\(/.test(code);
+  for (let m; (m = /\bawait\s+(?:\w+\.)?exec\s*\(/.exec(code)); ) {
+    const end = closeParen(code, m.index + m[0].length - 1);
+    if (end === -1) break;
+    code = `${code.slice(0, m.index)}EXEC__${code.slice(end)}`;
+  }
+  code = code.replace(/\(\s*EXEC__\s*\)\s*\.\s*(code|signal)\b/g, ' CODE__ ').replace(/\(\s*EXEC__\s*\)\s*\.\s*stderr\b/g, ' ERR__ ');
+
+  const rename = (name: string, token: string) => {
+    code = code.replace(new RegExp(`(?<![.\\w$])${name}\\b(?!\\s*:)(?!\\s*=[^=])`, 'g'), ` ${token} `);
+  };
+  const esc = (n: string) => n.replace(/\$/g, '\\$');
+  for (const m of [...code.matchAll(/\{([^{}]*)\}\s*=\s*EXEC__/g)]) {
+    for (const part of m[1]!.split(',')) {
+      const [prop, alias] = part.split(':').map((x) => x.trim());
+      const name = alias ?? prop ?? '';
+      if (!/^[\w$]+$/.test(name)) continue;
+      if (prop === 'code' || prop === 'signal') rename(esc(name), 'CODE__');
+      else if (prop === 'stderr') rename(esc(name), 'ERR__');
+    }
+  }
+  for (const m of [...code.matchAll(/\b([\w$]+)\s*=\s*EXEC__(?!\s*[.[?])/g)]) {
+    const v = esc(m[1]!);
+    // Reassigned to something else, or shadowed by a parameter: leave it to the Judge.
+    if (new RegExp(`(?<![.\\w$])${v}\\s*=(?![=>])(?!\\s*EXEC__)`).test(code) || new RegExp(`(?<![.\\w$])${v}\\s*\\)?\\s*=>`).test(code)) continue;
+    code = code.replace(new RegExp(`(?<![.\\w$])${v}\\s*\\??\\.\\s*(?:code|signal)\\b(?!\\s*\\()`, 'g'), ' CODE__ ').replace(new RegExp(`(?<![.\\w$])${v}\\s*\\??\\.\\s*stderr\\b`, 'g'), ' ERR__ ');
+  }
+  for (let pass = 0; pass < 3; pass++) {
+    for (const m of [...code.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=\s*([^;\n]+)/g)]) {
+      if (isOnly('CODE__', m[2]!)) rename(esc(m[1]!), 'CODE__');
+      else if (isOnly('ERR__', m[2]!)) rename(esc(m[1]!), 'ERR__');
+    }
+  }
+
+  const assertions: Assertion[] = [];
+  for (const m of code.matchAll(/\bassert\b((?:\s*\.\s*\w+)*)\s*\(/g)) {
+    const open = m.index + m[0].length - 1;
+    const end = closeParen(code, open);
+    if (end === -1) continue;
+    const method = m[1]!.replace(/\s/g, '').split('.').filter((x) => x !== '' && x !== 'strict').pop() ?? 'ok';
+    const args = splitArgs(code.slice(open + 1, end - 1));
+    assertions.push({ method, values: args.slice(0, method === 'ok' || method === 'ifError' || method === 'rejects' || method === 'throws' ? 1 : 2) });
+  }
+  return { usesExec, assertions };
+}
+
+const about = (token: string, a: Assertion) => a.values.some((v) => isOnly(token, v)) && a.values.every((v) => isOnly(token, v) || isLiteral(v));
+
+/** True when the draft uses exec and every assertion in it checks an exec exit code itself. */
+export function checksOnlyExitCodes(content: string): boolean {
+  const { usesExec, assertions } = assertionsOf(content);
+  return usesExec && assertions.length > 0 && assertions.every((a) => about('CODE__', a));
+}
+
+/** True when some assertion checks an exec exit code (worth a note to the reviewer). */
+export function checksAnExitCode(content: string): boolean {
+  return assertionsOf(content).assertions.some((a) => a.values.some((v) => v.includes('CODE__')));
+}
+
+const NEGATIVE = /^(?:rejects|throws|doesNotMatch|doesNotReject|doesNotThrow|ifError|fail|not[A-Z]\w*)$/;
+
+/**
+ * True when assertions were recognized across the suite and none is positive: each is a negative form, an exec
+ * exit code, or an exec's stderr. Such a suite can pass with the feature missing.
+ */
+export function lacksPositiveAssertion(contents: readonly string[]): boolean {
+  const all = contents.flatMap((c) => assertionsOf(c).assertions);
+  return all.length > 0 && all.every((a) => NEGATIVE.test(a.method) || about('CODE__', a) || about('ERR__', a));
+}

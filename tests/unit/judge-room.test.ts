@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -134,6 +134,7 @@ function fakeJudge(visibleExit: (cmd: string[]) => { code: number | null; timedO
         const r = spawnSync(process.execPath, [map(cmd[1]!), ...cmd.slice(2)], { encoding: 'utf8', env: { ...process.env, VF_JUDGE_BASE: map(JUDGE_PATHS.judge) } });
         return { exitCode: r.status, stdout: r.stdout, stderr: r.stderr, timedOut: false };
       }
+      if (cmd.join(' ').includes('find /workspace')) for (const d of ['workspace', 'tmp']) if (existsSync(map(d))) for (const n of readdirSync(map(d))) rmSync(join(map(d), n), { recursive: true, force: true });
       if (cmd.join(' ').includes('kill -9 -1')) return { exitCode: 0, stdout: '', stderr: '', timedOut: false };
       const e = visibleExit(cmd);
       return { exitCode: e.code, stdout: e.stdout ?? '', stderr: '', timedOut: e.timedOut ?? false };
@@ -233,6 +234,47 @@ describe('runJudge', () => {
     });
     expect(seq.filter((s) => s === `kill:${HARNESS_USER.uid}:${HARNESS_USER.gid}`)).toHaveLength(2);
     expect(seq.at(-1)).toBe('guard:finalize');
+  });
+
+  it('Defect S: restores and verifies the workspace before every hidden test, after killing runner_app', async () => {
+    const f = fakeJudge();
+    const out = await judge(fixture(), f, FIX);
+    expect(out.verdict, out.reason).toBe('pass');
+    const seq = f.calls
+      .filter((c) => ['run', 'spawn', 'copyInTar'].includes(c.op))
+      .map((c) => (c.op === 'copyInTar' ? 'tar' : c.user === '0:0' ? c.cmd![2]! : c.op === 'spawn' ? 'spawn' : c.cmd!.join(' ').includes('find /workspace') ? 'wipe' : 'other'));
+    const spawns = seq.flatMap((s, i) => (s === 'spawn' && seq[i - 1] !== 'spawn' ? [i] : []));
+    expect(spawns).toHaveLength(2);
+    for (const i of spawns) expect(seq.slice(i - 4, i)).toEqual(['wipe', 'tar', 'verify-workspace', 'tar']);
+  });
+
+  it.each([
+    ['a changed file', (ws: string) => writeFileSync(join(ws, 'src', 'add.js'), 'module.exports = (a, b) => a + b; // other')],
+    ['an extra file', (ws: string) => writeFileSync(join(ws, 'extra.js'), '1')],
+    ['a missing file', (ws: string) => rmSync(join(ws, 'src', 'add.js'))],
+    ['an extra directory', (ws: string) => mkdirSync(join(ws, 'node_modules'))],
+  ])('Defect S: %s after the restore is could_not_check', async (_n, tamper) => {
+    const f = fakeJudge();
+    const real = f.driver.copyInTar.bind(f.driver);
+    f.driver.copyInTar = async (h, tar, dest) => {
+      await real(h, tar, dest);
+      if (existsSync(join(f.root, 'workspace', 'src', 'add.js'))) tamper(join(f.root, 'workspace'));
+    };
+    const out = await judge(fixture(), f, FIX);
+    expect(out.verdict, out.reason).toBe('could_not_check');
+    expect(f.calls.some((c) => c.op === 'spawn')).toBe(false);
+  });
+
+  it('Defect Q: a hidden test that rests on an exit code makes the run could_not_check, whatever else passes', async () => {
+    const fx = fixture();
+    const body = "module.exports = async ({ exec, assert }) => { const r = await exec(['node', '-e', '0']); const ok = r.code === 0; assert.ok(ok && typeof r.stdout === 'string'); };\n";
+    const r = commitApprovedHiddenTests({ store: fx.store, taskId: 't-q', drafts: [hidden('h1'), hidden('h2', body)], decision: { action: 'approve' } });
+    if (r.status !== 'committed') throw new Error('fixture');
+    const suite = loadApprovedSuite(fx.store, 't-q');
+    const out = await judge(fx, fakeJudge(), FIX, { suite });
+    expect(out.verdict).toBe('could_not_check');
+    expect(out.reason).toMatch(/exit code/i);
+    expect((await judge(fx, fakeJudge(), patch('module.exports = (a, b) => a * b;'), { suite })).verdict).toBe('fail');
   });
 
   it('ignores forged visible-check stdout such as "VERDICT: PASS"', async () => {

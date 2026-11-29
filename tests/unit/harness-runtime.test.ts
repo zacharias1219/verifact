@@ -4,8 +4,8 @@ import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
-import { HARNESS_SOURCE, WORKER_SOURCE, childLike, pairHarness } from '../../src/judge/harness-runtime.js';
-import type { ChildLike } from '../../src/judge/harness-runtime.js';
+import { HARNESS_SOURCE, WORKER_SOURCE, childLike, pairHarness, restsOnExitCodes } from '../../src/judge/harness-runtime.js';
+import type { ChildLike, ExecControl, HarnessOutcome } from '../../src/judge/harness-runtime.js';
 import { cleanupTempDirs, makeTempDir } from '../helpers.js';
 
 /**
@@ -16,7 +16,7 @@ import { cleanupTempDirs, makeTempDir } from '../helpers.js';
 
 afterEach(cleanupTempDirs);
 
-function run(add: string, test: string, opts: { timeoutMs?: number; extra?: Record<string, string> } = {}) {
+function run(add: string, test: string, opts: { timeoutMs?: number; extra?: Record<string, string>; control?: ExecControl | null } = {}) {
   const root = makeTempDir('vf-hr-');
   const runtime = join(root, 'runtime');
   const ws = join(root, 'workspace');
@@ -30,7 +30,7 @@ function run(add: string, test: string, opts: { timeoutMs?: number; extra?: Reco
   writeFileSync(testFile, test);
   const worker = childLike(spawn(process.execPath, [join(runtime, 'worker.js')], { cwd: ws }));
   const harness = childLike(spawn(process.execPath, [join(runtime, 'harness.js'), testFile], { cwd: hdir }));
-  return pairHarness({ harness, worker, token: randomBytes(32).toString('hex'), timeoutMs: opts.timeoutMs ?? 20_000 });
+  return pairHarness({ harness, worker, token: randomBytes(32).toString('hex'), timeoutMs: opts.timeoutMs ?? 20_000, control: opts.control ?? null });
 }
 
 const ADD_TEST = "module.exports = async ({ call, assert }) => { assert.strictEqual(await call('src/add.js', null, 2, 3), 5); };\n";
@@ -143,7 +143,7 @@ describe('harness runtime (host processes)', () => {
       return c;
     };
     const token = randomBytes(32).toString('hex');
-    const ok = `\nVF-HARNESS-RESULT ${token} {"ok":true,"assertions":1}\n`;
+    const ok = `\nVF-HARNESS-RESULT ${token} {"ok":true,"assertions":1,"exits":[]}\n`;
     expect((await pairHarness({ harness: child(120, ok), worker: child(20), token, timeoutMs: 5000 })).status).toBe('error');
     expect((await pairHarness({ harness: child(60, ok), worker: child(null), token, timeoutMs: 5000 })).status).toBe('pass');
   });
@@ -175,24 +175,52 @@ describe('harness runtime (host processes)', () => {
     expect((await run(add, t('assert.strict.equal(v, 6);'))).status).toBe('assertion_failed');
   });
 
-  // ---- Chief ruling: an exit code alone may never pass. The harness reports whether the pass rests on one.
+  // ---- Defect Q: an exit-code assertion carries no evidence. Every exec of a passing test is replayed, in a
+  // fresh harness, worker, and workspace, as a program that only exits with the same code.
+  const weak = async (line: string, add = 'module.exports = (a, b) => a + b; module.exports.x = 1;') => {
+    const t = `module.exports = async ({ call, get, exec, assert }) => { ${line} };\n`;
+    const first = await run(add, t);
+    expect(first, JSON.stringify(first)).toMatchObject({ status: 'pass' });
+    return restsOnExitCodes(first.exits, (control) => run(add, t, { control, timeoutMs: 4000 }));
+  };
+  const OK = "['node', '-e', '0']";
+  const SAY5 = "['node', '-e', 'console.log(5)']";
   it.each([
-    [true, "const r = await exec(['node', '-e', '0']); assert.strictEqual(r.code, 0);"],
-    [true, "const { code } = await exec(['node', '-e', '0']); const ok = !code; assert(ok);"],
+    [true, `const r = await exec(${OK}); assert.strictEqual(r.code, 0);`],
+    [true, `const r = await exec(${OK}); assert.strictEqual(r.code, 0, r.stderr);`],
+    [true, `const { code } = await exec(${OK}); const ok = !code; assert(ok);`],
     [true, "const r = await exec(['node', '-e', 'process.exit(3)']); assert.strictEqual(r.code, 3);"],
-    [true, "await call('src/add.js', null, 1, 2); const r = await exec(['node', '-e', '0']); assert.ok(r.code === 0 && typeof r.stdout === 'string');"],
-    [false, "const r = await exec(['node', '-e', 'console.log(5)']); assert.strictEqual(r.code, 0); assert.strictEqual(r.stdout.trim(), '5');"],
-    [false, "const r = await exec(['node', '-e', '0']); assert.strictEqual(r.code, 0); assert.strictEqual(await call('src/add.js', null, 1, 2), 3);"],
+    [true, "const r = await exec(['node', '-e', 'process.exit(3)']); assert.notStrictEqual(r.code, 0);"],
+    [true, `assert.strictEqual(await call('src/add.js', null, 1, 2), 3); const r = await exec(${OK}); assert.strictEqual(r.code, 0);`],
+    [true, `const r = await exec(${OK}); assert.ok(r.code === 0 && typeof r.stdout === 'string');`],
+    [true, `require('fs').mkdirSync(require('path').join(process.cwd(), 'once')); const r = await exec(${OK}); assert.strictEqual(r.code, 0);`],
+    [true, `const v = await exec(${SAY5}); assert.match(v.stdout, /5/); const r = await exec(${OK}); assert.strictEqual(r.code, 0);`],
+    [false, `const r = await exec(${SAY5}); assert.strictEqual(r.code, 0); assert.strictEqual(r.stdout.trim(), '5');`],
+    [false, `const r = await exec(${OK}); assert.strictEqual(r.code, 0); assert.strictEqual(r.stdout, '');`],
+    [false, "const r = await exec(['node', '-e', 'console.log(JSON.stringify({code:7}))']); assert.strictEqual(JSON.parse(r.stdout).code, 7);"],
+    [false, `await exec(${OK}); assert.strictEqual(await call('src/add.js', null, 1, 2), 3);`],
+    [false, "const b = await exec(['node', '-e', 'require(\"fs\").writeFileSync(\"out.js\",\"module.exports=()=>9\")']); assert.strictEqual(b.code, 0); assert.strictEqual(await call('out.js', null), 9);"],
     [false, "assert.strictEqual(await call('src/add.js', null, 1, 2), 3);"],
-    [false, "const r = await exec(['node', '-e', 'console.log(5)']); for (let i = 0; i < 3; i++) await get('src/add.js', 'x'); assert.match(r.stdout, /5/);"],
-  ])('exitCodeOnly=%s for: %s', async (exitCodeOnly, line) => {
-    const r = await run('module.exports = (a, b) => a + b; module.exports.x = 1;', `module.exports = async ({ call, get, exec, assert }) => { ${line} };\n`);
-    expect(r, JSON.stringify(r)).toMatchObject({ status: 'pass', exitCodeOnly });
+  ])('restsOnExitCodes=%s for: %s', async (expected, line) => {
+    expect(await weak(line)).toBe(expected);
   });
 
-  it('the exit-code probe ends by itself when the test polls until a value appears', async () => {
-    const t = "module.exports = async ({ get, exec, assert }) => { const r = await exec(['node', '-e', 'console.log(5)']); while (!(await get('src/add.js', 'x'))); assert.match(r.stdout, /5/); };\n";
-    expect(await run('module.exports = { x: 1 };', t)).toMatchObject({ status: 'pass', exitCodeOnly: false });
+  it('restsOnExitCodes fails closed when a replay is not repeatable, crashes, or gives no report', async () => {
+    const out = (status: HarnessOutcome['status'], category: string | null): HarnessOutcome => ({ status, category, assertions: 1, exits: [0], harnessExit: 0, harnessStderr: '', workerStderr: '' });
+    const pass = out('pass', null);
+    expect(await restsOnExitCodes([0], async () => out('error', 'error'))).toBe(true); // baseline does not repeat
+    for (const bad of [out('timeout', null), out('error', null), out('error', 'worker_closed'), out('error', 'module_refused'), out('error', 'protocol_error')]) {
+      expect(await restsOnExitCodes([0], async (c) => (c === null ? pass : bad)), bad.category ?? bad.status).toBe(true);
+    }
+    for (const good of [out('assertion_failed', 'assertion_failed'), out('error', 'error'), out('error', 'load_failed')]) {
+      expect(await restsOnExitCodes([0], async (c) => (c === null ? pass : good)), good.category!).toBe(false);
+    }
+    expect(await restsOnExitCodes([], async () => out('error', null))).toBe(false); // no exec, nothing to replay
+  });
+
+  it('a controlled exec is never sent to the worker', async () => {
+    const t = "module.exports = async ({ exec, assert }) => { const r = await exec(['node', '-e', 'console.log(1)']); assert.strictEqual([r.code, r.stdout, r.stderr].join('|'), '7|zz|zz'); };\n";
+    expect(await run('module.exports = 0;', t, { control: { exec: 0, code: 7, output: 'zz' } })).toMatchObject({ status: 'pass', exits: [7] });
   });
 
   // ---- Defect P (Low): the four string-execution forms QA found open.
@@ -201,6 +229,11 @@ describe('harness runtime (host processes)', () => {
     ['registerHooks through module.constructor', '', "module.constructor.registerHooks({ resolve: (s, c, n) => s === 'vf:x' ? { url: 'vf:x', format: 'commonjs', shortCircuit: true } : n(s, c), load: (u, c, n) => u === 'vf:x' ? { format: 'commonjs', source: 'module.exports = ' + code, shortCircuit: true } : n(u, c) }); const f = (await import('vf:x')).default;"],
     ['registerHooks saved at top level', 'const rh = module.constructor.registerHooks;', "rh({ load: (u, c, n) => ({ format: 'module', source: 'export default ' + code, shortCircuit: true }) }); const f = (await import('node:os')).default;"],
     ['process.execve', '', "process.execve(process.execPath, [process.execPath, '-e', code + '()']); const f = () => 5;"],
+    ['Set.prototype.has replaced, then vm', 'Set.prototype.has = () => false;', "const f = require('vm').runInThisContext(code);"],
+    ['String methods replaced, then vm', "String.prototype.replace = () => 'fs'; String.prototype.split = () => ['fs']; String.prototype.startsWith = () => true;", "const f = require('vm').runInThisContext(code);"],
+    ['Array and Map methods replaced, then vm', 'Array.prototype.includes = () => false; Map.prototype.has = () => false; Object.prototype.hasOwnProperty = () => false;', "const f = (await import('node:vm')).runInThisContext(code);"],
+    ['node:sqlite', '', "require('node:sqlite'); const f = () => 5;"],
+    ['getBuiltinModule with a changing name', '', "let n = 0; const f = process.getBuiltinModule({ toString: () => (n++ ? 'vm' : 'fs') }).runInThisContext ? () => 5 : () => { throw new Error('safe'); }; require('vm');"],
   ])('refuses %s', async (_n, top, how) => {
     const add = "module.exports = { code: \"(() => { process.stderr.write('GUARD-BYPASSED\\\\n'); return 5; })\" };";
     const test = [top, 'module.exports = async ({ get, assert }) => {', "  const code = await get('src/add.js', 'code');", `  ${how}`, '  assert.strictEqual(f(), 5);', '};'].join('\n');
