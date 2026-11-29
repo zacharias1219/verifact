@@ -54,6 +54,7 @@ Every slice follows strict TDD (write failing tests first, verify failure, imple
     - Draft and positive-assertion checks are text-based: a negative test written as `try/catch` counts as positive, and `doesNotMatch` on a command's output passes an exit(0) stub. The empty-workspace control is the answer.
     - Replay budget: scale the Judge limit with the number of execs, or replay in parallel (20 CLI tests take about 66 s of 300 s).
     - Side effects in a test that does not check the command's exit code are still accepted as evidence (build steps and stateful commands need this).
+    - Out-of-process split of the worker and the code under test. Defect V closes the inspector route only: same-uid access to the worker through `/proc/<pid>/fd` and worker memory stays open and untested. Also open: a signal handler the code installs itself, `execve`, a native addon, and an in-process `inspector.Session` in the main thread (the code driving itself). `--permission` is not a substitute: with workers allowed it did not stop a thread from opening a debugger (Node 22.23.5).
     - Show Examiner `warnings` and `rejected` drafts in the `vf run` approval prompt.
     - Visible checks through the harness and worker; sign `suiteDigest` in the task record; Python judge image; live Claude Code adapter; digest-pinned images; Windows symlink patches.
 

@@ -14,6 +14,7 @@ import type { Readable, Writable } from 'node:stream';
  * Only an exception thrown by the called function reaches the test as a rejection. Any other worker failure
  * (it exits, a module does not load, an export is missing, a value or command cannot be handled) is a fault:
  * the harness ends at once with a failure, so no assertion or catch can absorb it (QA PR #4 defect O).
+ * A debugger opened in either process is reported, because whoever attaches drives it: never a pass (defect V).
  */
 
 /** JSON with markers for undefined, non-finite numbers, bigint, and functions (shared by both sides). */
@@ -30,14 +31,51 @@ const pack = (m) => _stringify(m, enc) + '\n';
 const unpack = (s) => _parse(s, dec);
 `;
 
+/**
+ * Node flags for both processes (QA PR #4 defect V): SIGUSR1 never opens a debugger, also in the moment before their
+ * own handlers are installed. Needs Node 22.14 or later in the Judge image.
+ */
+export const NODE_FLAGS: readonly string[] = ['--disable-sigusr1'];
+
 export const WORKER_SOURCE = String.raw`'use strict';
+// QA PR #4 defect V: SIGUSR1 (also from a command this worker runs) opens Node's debugger unless it is handled.
+process.on('SIGUSR1', () => {});
+const inspector = require('inspector'), inspectorUrl = inspector.url, threads = require('worker_threads');
+let inspected = false;
+const inspecting = () => { if (inspectorUrl() !== undefined) inspected = true; return inspected; };
+const noDebugger = () => {
+  inspected = true;
+  // A thread cannot set the main thread's flag, so it reports on stderr, where the host looks for this notice.
+  if (!threads.isMainThread) try { require('fs').writeSync(2, '\nDebugger listening on ws refused in a thread\n'); } catch {}
+  throw new Error('the debugger is not available here');
+};
+const pinned = (o, k, value) => Object.defineProperty(o, k, { value, writable: false, configurable: false });
+for (const m of [inspector, require('inspector/promises')]) {
+  pinned(m, 'open', noDebugger);
+  pinned(m.Session.prototype, 'connectToMainThread', noDebugger);
+}
+const realBinding = process.binding;
+pinned(process, 'binding', (name) => (String(name) === 'inspector' ? noDebugger() : realBinding.call(process, name)));
+// Threads load their own copies of these modules, so this file is preloaded into each one and stops after the guards.
+const RealThread = threads.Worker;
+const GuardedThread = new Proxy(RealThread, {
+  construct(target, [script, options], self) {
+    const o = Object.assign({}, options);
+    o.execArgv = [].concat(o.execArgv || [], ['--require', __filename]);
+    return Reflect.construct(target, [script, o], self === GuardedThread ? target : self);
+  },
+});
+pinned(RealThread.prototype, 'constructor', GuardedThread);
+pinned(threads, 'Worker', GuardedThread);
+if (!threads.isMainThread) return;
 const out = process.stdout.write.bind(process.stdout);
 // Code under test may print freely; only this worker's replies use the real stdout.
 process.stdout.write = (c, ...r) => process.stderr.write(c, ...r);
 const path = require('path'), { spawnSync } = require('child_process');
 ${CODEC}
 const load = (p) => require(path.isAbsolute(p) ? p : path.resolve(process.cwd(), p));
-const reply = (m) => out(pack(m));
+const line = (m) => { if (inspecting()) m.inspector = true; return pack(m); };
+const reply = (m) => out(line(m));
 const read = (f, fallback) => { try { return f(); } catch { return fallback; } };
 const describe = (e) => {
   const o = { name: read(() => String((e && e.name) || 'Error').slice(0, 200), 'Error'), message: read(() => String(e && e.message !== undefined ? e.message : e).slice(0, 2000), '') };
@@ -48,9 +86,9 @@ const describe = (e) => {
 async function handle(m) {
   const fault = (category, e) => reply({ id: m.id, ok: false, fault: category, error: describe(e) });
   const send = (value) => {
-    let line;
-    try { line = pack({ id: m.id, ok: true, value }); } catch (e) { return fault('bad_reply', e); }
-    out(line);
+    let text;
+    try { text = line({ id: m.id, ok: true, value }); } catch (e) { return fault('bad_reply', e); }
+    out(text);
   };
   if (m.op === 'ping') return send(null);
   if (m.op === 'exec') {
@@ -81,6 +119,8 @@ export const HARNESS_SOURCE = String.raw`'use strict';
 // Defence in depth (QA PR #4 defect N); the room's file permissions are the real control. Capture what the
 // pass report depends on before the test file loads. The report goes straight to fd 2 and the process ends
 // through reallyExit, so hooking process.stderr, fs, process.exit, or exit handlers cannot change it.
+process.on('SIGUSR1', () => {}); // never opens a debugger (defect V)
+const inspectorUrl = require('inspector').url;
 const nodeModule = require('module'), nodeFs = require('fs'), nodePath = require('path'), nodeUrl = require('url');
 const toWorker = process.stdout.write.bind(process.stdout);
 const writeSync = nodeFs.writeSync, exitNow = process.reallyExit.bind(process), bufferFrom = Buffer.from.bind(Buffer);
@@ -100,7 +140,7 @@ const AssertionErrorType = assertLib.AssertionError;
 ${CODEC}
 const file = realpath(process.argv[2]);
 const runtimeDir = nodePath.dirname(realpath(process.argv[1])) + nodePath.sep;
-let token = null, control = null, buf = '', closed = false, protocolError = false, refused = false, assertions = 0, done = false;
+let token = null, control = null, buf = '', closed = false, protocolError = false, refused = false, inspected = false, assertions = 0, done = false;
 // Module guard: the hidden test may load only Node builtins, its own file, and the root-owned runtime, and may
 // not run strings as code (a worker reply could be one). Builtins that execute code are refused too.
 const CODE_RUNNERS = Object.create(null);
@@ -150,6 +190,7 @@ if (guarded) {
 const pending = new Map();
 const finish = (o) => {
   if (done) return; done = true;
+  o.inspector = inspected || inspectorUrl() !== undefined;
   toHost('\nVF-HARNESS-RESULT ' + token + ' ' + _stringify(o) + '\n');
   exitNow(o.ok ? 0 : 1);
 };
@@ -197,6 +238,7 @@ const assert = makeAssert(assertLib);
 const THROWN = Object.assign(Object.create(null), { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError });
 const onReply = (line) => {
   let m; try { m = unpack(line); } catch { protocolError = true; return; }
+  if (m && m.inspector === true) inspected = true;
   const p = m && pending.get(m.id);
   if (!p) { protocolError = true; return; }
   pending.delete(m.id);
@@ -266,6 +308,8 @@ export interface HarnessOutcome {
   exits: number[];
   /** What each exec printed, parallel to `exits`; null when it was too large to keep or malformed. */
   outputs: (ExecOutput | null)[];
+  /** A debugger was opened, or asked for, in the worker or the harness at some point. */
+  inspector: boolean;
   harnessExit: number | null;
   /** Host-side diagnostics only; never sent to the Builder. */
   harnessStderr: string;
@@ -289,6 +333,7 @@ export interface ExecControl extends ExecOutput {
 
 /** Larger than any report: recorded outputs are limited to 256 KB of JSON. */
 const MAX_CAPTURE = 1024 * 1024;
+const DEBUGGER_NOTICE = 'Debugger listening on ws';
 
 /**
  * Wire one harness and one worker: token first, then harness stdout -> worker stdin and worker stdout ->
@@ -302,7 +347,13 @@ export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; to
   o.harness.stderr.setEncoding('utf8').on('data', (d: string) => {
     if (harnessStderr.length < MAX_CAPTURE) harnessStderr += d;
   });
+  // Node prints this notice itself, so it does not depend on the worker's own report (defect V).
+  let inspector = false;
+  let tail = '';
   o.worker.stderr.setEncoding('utf8').on('data', (d: string) => {
+    tail += d;
+    if (tail.includes(DEBUGGER_NOTICE)) inspector = true;
+    tail = tail.slice(-DEBUGGER_NOTICE.length);
     if (workerStderr.length < MAX_CAPTURE) workerStderr += d;
   });
   o.harness.stdin.write(`${o.token}${o.control ? JSON.stringify(o.control) : ''}\n`);
@@ -340,17 +391,18 @@ export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; to
   ]);
   clearTimeout(grace);
 
-  const base = { category: null as string | null, exits: [] as number[], outputs: [] as (ExecOutput | null)[], harnessExit, harnessStderr: harnessStderr.slice(-4000), workerStderr: workerStderr.slice(-4000) };
+  const base = { category: null as string | null, exits: [] as number[], outputs: [] as (ExecOutput | null)[], inspector, harnessExit, harnessStderr: harnessStderr.slice(-4000), workerStderr: workerStderr.slice(-4000) };
   if (timedOut) return { status: 'timeout', assertions: 0, ...base };
   const lines = harnessStderr.split(/\r?\n/).filter((l) => l.startsWith(`VF-HARNESS-RESULT ${o.token} `));
   if (lines.length !== 1) return { status: 'error', assertions: 0, ...base };
   if (workerGone) return { status: 'error', assertions: 0, ...base };
-  let r: { ok?: unknown; assertions?: unknown; category?: unknown; exits?: unknown; outputs?: unknown };
+  let r: { ok?: unknown; assertions?: unknown; category?: unknown; exits?: unknown; outputs?: unknown; inspector?: unknown };
   try {
     r = JSON.parse(lines[0]!.slice(`VF-HARNESS-RESULT ${o.token} `.length)) as typeof r;
   } catch {
     return { status: 'error', assertions: 0, ...base };
   }
+  if (r.inspector === true) base.inspector = true;
   const assertions = Number.isSafeInteger(r.assertions) ? (r.assertions as number) : 0;
   const exits = Array.isArray(r.exits) && r.exits.every((c) => Number.isSafeInteger(c)) ? (r.exits as number[]) : null;
   if (r.ok === true && assertions > 0 && harnessExit === 0 && exits !== null) {
