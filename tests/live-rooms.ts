@@ -56,7 +56,6 @@ export default async function setupLiveRooms(_project?: unknown, runner: Runner 
   await sweepRooms(runner, (owner) => owner !== mine && !isAlive(owner));
   return async () => {
     const left = await sweepRooms(runner, (owner) => owner === mine);
-    if (left > 0) process.stderr.write(`live tests left ${left} room(s) or network(s) behind; removed
-`);
+    if (left > 0) process.stderr.write(`live tests left ${left} room(s) or network(s) behind; removed\n`);
   };
 }
