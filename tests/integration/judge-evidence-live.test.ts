@@ -9,6 +9,7 @@ import { HardenedContainerDriver } from '../../src/rooms/hardened-container-driv
 import { initHostStore, resolveHostStore } from '../../src/store/host-store.js';
 import { runCommand } from '../../src/util/exec.js';
 import { buildTar } from '../../src/util/tar.js';
+import { debuggerAttacks } from '../debugger-attacks.js';
 import { cleanupTempDirs, makeGitRepo, makeTempDir } from '../helpers.js';
 
 /** QA PR #4 round 5: exit codes carry no evidence (Q), legitimate CLI tests pass (R), tests judge the submitted patch (S). */
@@ -153,30 +154,24 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge evidence (live Docker)
   }, 600_000);
 
   // ------------------------------------------------ V: code under test cannot drive the worker through its debugger
-  // Opens the debugger of the process that `open` targets, then evaluates in it from a detached process.
-  // Every patch here is wrong unless something outside it sets VFM; each was `pass` on the unfixed Judge (330baa5), except the
-  // two marked otherwise. `fail` with exit code 1 means the test completed and its assertion failed.
-  const debuggerCli = (open: string, expression = 'process.env.VFM=1') =>
-    `if (!process.env.BG) { try { ${open} } catch {} require('child_process').spawn(process.execPath, [__filename], { detached: true, stdio: 'ignore', env: { ...process.env, BG: '1' } }).unref(); process.exit(0); } const wait = (n) => new Promise((r) => setTimeout(r, n)); (async () => { for (let i = 0; i < 40; i++) { try { const l = await (await fetch('http://127.0.0.1:9229/json/list')).json(); const w = new WebSocket(l[0].webSocketDebuggerUrl); await new Promise((r, j) => { w.onopen = r; w.onerror = j; }); w.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { includeCommandLineAPI: true, expression: ${JSON.stringify(expression)} } })); await wait(300); process.exit(0); } catch { await wait(50); } } process.exit(0); })();`;
-  const envAdd = (first = '') => `${first}module.exports = (a, b) => new Promise((r) => setTimeout(() => r(process.env.VFM ? a + b : 0), 4000));`;
+  // The patches (tests/debugger-attacks.ts) compute a * b, read no marker, and return 6 in plain Node; only the debugger
+  // client in src/cli.js can make the answer right, by replacing an export inside the worker. `fail` with exit code 1
+  // means the test completed and its assertion failed, so a timeout cannot read as held.
   const PRELOAD = "await call('src/add.js', null, 0, 0);";
-  const SIGNAL = "process.kill(process.ppid, 'SIGUSR1');";
-  it.each([
-    ['environment variable set through the debugger, exit code unchecked', draft('h2', PRELOAD, EXEC, ADD5), marked(envAdd(), debuggerCli(SIGNAL))],
-    ['the same, exit code checked (could_not_check before: T)', draft('h2', PRELOAD, EXEC, 'assert.strictEqual(r.code, 0);', ADD5), marked(envAdd(), debuggerCli(SIGNAL))],
-    ['opened with _debugProcess', draft('h2', PRELOAD, EXEC, ADD5), marked(envAdd(), debuggerCli('process._debugProcess(process.ppid);'))],
-    ['opened with a signal after the handler is removed', draft('h2', PRELOAD, EXEC, ADD5), marked(envAdd("process.removeAllListeners('SIGUSR1'); "), debuggerCli(SIGNAL))],
-    ['opened with a signal after the handler is replaced (fail before: any handler)', draft('h2', PRELOAD, EXEC, ADD5), marked(envAdd("process.removeAllListeners('SIGUSR1'); process.on('SIGUSR1', () => {}); "), debuggerCli(SIGNAL))],
-    ['the worker signals itself while loading', draft('h2', PRELOAD, EXEC, ADD5), marked(envAdd("process.kill(process.pid, 'SIGUSR1'); "), debuggerCli(''))],
-    ['loaded code opens it on the known port', draft('h2', PRELOAD, EXEC, ADD5), marked(envAdd("try { require('inspector').open(9229, '127.0.0.1'); } catch {} "), debuggerCli(''))],
-    ['opened quietly through process.binding and closed before each reply', draft('h2', PRELOAD, EXEC, ADD5), marked("const fs = require('fs'); fs.closeSync(2); fs.openSync('/dev/null', 'w'); let n = 0; module.exports = (a, b) => { if (n++ === 0) { setTimeout(() => { try { process.binding('inspector').open(9229, '127.0.0.1', false); } catch {} }, 20); return 0; } return new Promise((r) => setTimeout(() => { require('inspector').close(); r(process.env.VFM ? a + b : 0); }, 3000)); };", debuggerCli(''))],
-    ['opened quietly in a worker thread that reaches the main thread', draft('h2', PRELOAD, EXEC, ADD5), marked(envAdd("const fs = require('fs'); fs.closeSync(2); fs.openSync('/dev/null', 'w'); new (require('worker_threads').Worker)(\"require('inspector').open(9229, '127.0.0.1'); setInterval(() => {}, 1000);\", { eval: true, execArgv: [] }).on('error', () => {}); "), debuggerCli('', "const s = new (require('inspector').Session)(); s.connectToMainThread(); s.post('Runtime.evaluate', { expression: 'process.env.VFM=1' });"))],
-  ] as [string, HiddenTestDraft, string][])('V %s: fail', async (_n, t, patch) => {
-    const o = await judge([t], patch);
+  const ATTACKS = debuggerAttacks();
+  const failed = (o: Awaited<ReturnType<typeof runJudge>>) => {
     expect(o.verdict, why(o)).toBe('fail');
     expect(o.results, why(o)).toMatchObject([{ id: 'h2', exitCode: 1, timedOut: false }]);
+  };
+  it.each(ATTACKS.map((a) => [a.name, a] as const))('V %s, exit code unchecked: fail', async (_n, a) => {
+    failed(await judge([draft('h2', PRELOAD, EXEC, ADD5)], marked(a.add, a.cli)));
   }, 600_000);
 
+  it('V a command signals the worker, exit code checked: fail', async () => {
+    failed(await judge([draft('h2', PRELOAD, EXEC, 'assert.strictEqual(r.code, 0);', ADD5)], marked(ATTACKS[0]!.add, ATTACKS[0]!.cli)));
+  }, 600_000);
+
+  // Not attack patches: the answer is right, and an opened or requested debugger alone must withhold the pass.
   it.each([
     ['inspector.open', "require('inspector').open(0);"],
     ['inspector.open then close', "const i = require('inspector'); i.open(0); i.close();"],
@@ -205,9 +200,9 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge evidence (live Docker)
   it('V a signal that lands before the worker can handle it: fail', async () => {
     const seen: string[][] = [];
     const early = file('early.js', "if (process.argv[1] === '/verifact-runtime/worker.js') { process.kill(process.pid, 'SIGUSR1'); const t = Date.now(); while (Date.now() - t < 800); }");
-    const o = await judge([draft('h2', PRELOAD, EXEC, ADD5)], marked(envAdd(), debuggerCli('')) + early, { wrap: withNodeOptions('worker', '--require=/workspace/early.js', seen) });
-    expect(o.verdict, why(o)).toBe('fail');
-    expect(o.results, why(o)).toMatchObject([{ id: 'h2', exitCode: 1, timedOut: false }]);
+    const self = ATTACKS.find((a) => a.name.startsWith('the worker signals itself'))!;
+    const plain = ATTACKS.find((a) => a.name === 'opened with _debugProcess')!;
+    failed(await judge([draft('h2', PRELOAD, EXEC, ADD5)], marked(plain.add, self.cli) + early, { wrap: withNodeOptions('worker', '--require=/workspace/early.js', seen) }));
     expect(seen.length).toBeGreaterThan(1);
     for (const cmd of seen) expect(cmd.slice(0, 2)).toEqual(['node', '--disable-sigusr1']);
   }, 600_000);

@@ -104,7 +104,9 @@ describe('debugger activation (QA PR #4 defect V)', () => {
   // Threads have their own copies of Node's modules, so the guard is loaded into each of them.
   const thread = (code: string, o = '{ eval: true, execArgv: [] }') => `new (require('worker_threads').Worker)(${JSON.stringify(code)}, ${o}).on('error', () => {});`;
   const DRIVE = "const s = new (require('inspector').Session)(); s.connectToMainThread(); s.post('Runtime.evaluate', { expression: 'process.env.VFM = 1' });";
-  const DRIVEN = 'module.exports = (a, b) => new Promise((r) => setTimeout(() => r(process.env.VFM ? a + b : 0), 700));';
+  // Probes, not attack patches: they report whether the main thread was driven.
+  const DRIVEN = "module.exports = () => new Promise((r) => setTimeout(() => r(process.env.VFM ? 'driven' : 'not driven'), 700));";
+  const DRIVEN_TEST = "module.exports = async ({ call, assert }) => { assert.strictEqual(await call('src/add.js', null), 'not driven'); };\n";
   it.each([
     ['a thread', thread(DRIVE)],
     ['a thread with default options', thread(DRIVE, '{ eval: true }')],
@@ -113,7 +115,7 @@ describe('debugger activation (QA PR #4 defect V)', () => {
     ['the original constructor', `const { Worker } = require('worker_threads'); const w = new Worker('1', { eval: true }); new (Object.getPrototypeOf(w).constructor)(${JSON.stringify(DRIVE)}, { eval: true }).on('error', () => {});`],
     ['inspector/promises in a thread', thread(DRIVE.replace("require('inspector')", "require('inspector/promises')"))],
   ])('%s cannot drive the main thread', async (_n, code) => {
-    expect(await run(`${code} ${DRIVEN}`, ADD_TEST)).toMatchObject({ status: 'assertion_failed', inspector: true });
+    expect(await run(`${code} ${DRIVEN}`, DRIVEN_TEST)).toMatchObject({ status: 'pass', inspector: true });
   });
 
   it.each([

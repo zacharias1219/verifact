@@ -13,9 +13,10 @@
 - Verdict: zero hidden tests = `could_not_check` (or `fail`); visible exit codes can only fail a run.
 
 ## Passing Checks (Windows 11, Node 25.9.0, Docker Desktop 29.9.3 linux, 2026-11-29)
-- lint 0 problems; typecheck 0 errors; build OK; `npm test` 1362 passed, 134 skipped (Windows); `harness-runtime` 129 of 129 on Linux with Node 22 and 24
-- `VF_LIVE_DOCKER=1 npx vitest run` -> 1487 passed, 9 skipped (POSIX-only), 3 of 3 runs, about 9 minutes each; 0 leftover containers/networks
-- `tests/integration/judge-evidence-live.test.ts`: 65 live cases; V: 15 of 18 red on `330baa5` (14 got `pass`, 1 got `could_not_check`)
+- lint 0 problems; typecheck 0 errors; build OK; `npm test` 1379 passed, 142 skipped (Windows). Before the v4 rewrite of the V patches: `harness-runtime` 129 of 129 on Linux with Node 22 and 24
+- `tests/unit/debugger-attacks.test.ts`: every V attack patch returns 6 for add(2, 3) in plain Node; the same patch forges the answer in a worker without the guards and fails with them (signal routes run on macOS CI only)
+- At `68b5495`, before the rewrite: `VF_LIVE_DOCKER=1 npx vitest run` -> 1487 passed, 9 skipped (POSIX-only), 3 of 3 runs, about 9 minutes each; 0 leftover containers/networks
+- `tests/integration/judge-evidence-live.test.ts`: 65 live cases. The rewritten V patches have NOT run live yet (Chief hold until QA round 7 is done); the old ones were 15 of 18 red on `330baa5`
 
 ## Known Gaps (PR #5 items are in TASKS.md)
 - Measured, still `pass`: a marker stub in a test that does not check the exit code, when no ordinary call test covers that code; an exit(0) stub whose only check is `doesNotMatch` on stdout, beside a vouching test.
@@ -24,4 +25,4 @@
 - Each exec adds about 2 to 5 replays of roughly 1 s inside the 300 s Judge limit (20 CLI tests: 66 s). Draft checks are text-based. String-execution guard is in-process only. Lockdown verified on node:22-alpine only; "never settles" flake cause unproven.
 
 ## Next Slice
-- Out-of-process split, then the per-requirement rule, empty-workspace control (defect W), and the rest of PR #5 in TASKS.md. Nothing ships publicly before V and the independent attack pass are done.
+- Out-of-process split (plan in TASKS.md, starts after V merges), then the per-requirement rule, empty-workspace control (defect W), and the rest of PR #5 in TASKS.md. Nothing ships publicly before V and the independent attack pass are done.
