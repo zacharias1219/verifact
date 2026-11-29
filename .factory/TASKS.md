@@ -46,11 +46,14 @@ Every slice follows strict TDD (write failing tests first, verify failure, imple
   - 1-page Proof Generator outputting `records/<task-id>/proof.md` and self-contained `records/<task-id>/proof.html` (both listed as signed artifacts in `record.json`) (diff summary, checked vs unchecked items, check isolation mode, risk tier, attempts, duration, cost, signature status).
   - `vf apply <task-id>`, `vf list`, `vf inspect <task-id>`, and Mistakes-to-Checks workflow (proposing candidate checks to `pending-checks/` after 2+ failures and flagging checks idle for 20+ runs).
   - End-to-end TDD tests of the full task lifecycle across Low, Normal, and High risk tasks.
-  - Carried over from PR #4 (Chief rulings on QA rounds 4 and 5):
+  - Carried over from PR #4 (Chief rulings on QA rounds 4 to 6):
     - Judge detection (a patch that behaves only when it sees the Judge) cannot be prevented by a black-box judge. Randomize the runtime mount path per run and strip obvious env and path hints as a partial mitigation; add an honest caveat to the SPEC "0 cheats" target; README and case study state the threat model plainly ("no cheat we can detect gets through").
     - Late exit: code that throws correctly, then exits about 8 ms or more later, satisfies a negative assertion.
     - Forged replies with an observed request id: needs code under test out of the worker's process.
     - Empty-workspace control: run each hidden test against an empty workspace; one that still passes proves nothing.
+    - Draft and positive-assertion checks are text-based: a negative test written as `try/catch` counts as positive, and `doesNotMatch` on a command's output passes an exit(0) stub. The empty-workspace control is the answer.
+    - Replay budget: scale the Judge limit with the number of execs, or replay in parallel (20 CLI tests take about 66 s of 300 s).
+    - Side effects in a test that does not check the command's exit code are still accepted as evidence (build steps and stateful commands need this).
     - Show Examiner `warnings` and `rejected` drafts in the `vf run` approval prompt.
     - Visible checks through the harness and worker; sign `suiteDigest` in the task record; Python judge image; live Claude Code adapter; digest-pinned images; Windows symlink patches.
 

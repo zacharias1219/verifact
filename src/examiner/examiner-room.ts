@@ -106,7 +106,7 @@ function checkDraft(t: unknown, i: number): HiddenTestDraft {
   // QA PR #4 defect N: code under test must run only in the worker. /workspace is also unreadable to the
   // harness user, so this check is an early, readable refusal rather than the security boundary.
   if (DIRECT_WORKSPACE_LOAD.test(o.content as string)) bad(`test ${i} loads repo code directly; reach it through call/get/exec instead of require/import of /workspace`);
-  if (checksOnlyExitCodes(o.content as string)) bad(`test ${i} only checks an exec exit code; also assert on its stdout or stderr, or on state read through call/get`);
+  if (checksOnlyExitCodes(o.content as string)) bad(`test ${i} only checks an exec exit code or empty output, which carry no evidence; also assert a non-empty stdout or stderr, or state read through call/get`);
   return { id: o.id as string, requirementLabel: o.requirementLabel as string, filename, content: o.content as string };
 }
 
@@ -147,8 +147,10 @@ const CLAUDE_PROMPT = (taskFile: string, workspace: string) =>
     'get(modulePath, exportName) reads an exported value; exec(argv, {input}) runs a command in the repo and returns {code, stdout, stderr};',
     'assert is node:assert. The test passes only if it completes and makes at least one assertion. Tests run offline.',
     'Include at least one positive test per requirement: one that only a working implementation can satisfy. Tests that only expect errors are not enough.',
-    'An exit code carries no evidence: for every exec whose exit code you check, also assert that command\'s stdout or stderr, or state it produced (read through call/get).',
-    'Each test starts from a clean copy of the patched repository and an empty /tmp; run any build step it needs itself through exec.',
+    'An exit code carries no evidence and neither does an empty output. For every command-line requirement, assert at least one non-empty observable: its stdout or stderr, or state read through call/get.',
+    'If you check an exit code, assert that same command\'s non-empty output too, and let nothing else in that test depend on what the command changed.',
+    'For a command that changes state (a build, a file it creates), do not check its exit code; assert its output or the resulting state.',
+    'Each test starts from a clean copy of the patched repository and an empty /tmp. It does not see files made by visible checks or other tests, so run any build step it needs itself through exec.',
     'For errors, assert the error itself, such as assert.rejects(call(...), { name: "RangeError" }). Only an error thrown by the called function is a rejection;',
     'a crash, process.exit, a module that does not load, a missing export, or a command that cannot run or is killed fails the test. Use get to check that an export is absent.',
     'Do not require or import repository files, packages, or code-running builtins (node:test, vm, child_process, worker_threads, module, cluster, inspector, repl, sqlite, wasi), and do not eval: those fail the test.',

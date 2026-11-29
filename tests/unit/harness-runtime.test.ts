@@ -177,11 +177,11 @@ describe('harness runtime (host processes)', () => {
 
   // ---- Defect Q: an exit-code assertion carries no evidence. Every exec of a passing test is replayed, in a
   // fresh harness, worker, and workspace, as a program that only exits with the same code.
-  const weak = async (line: string, add = 'module.exports = (a, b) => a + b; module.exports.x = 1;') => {
+  const weak = async (line: string, add = "module.exports = (a, b) => a + b; module.exports.x = 1; module.exports.gate = (a, b) => (require('fs').existsSync('m') ? a + b : 0);") => {
     const t = `module.exports = async ({ call, get, exec, assert }) => { ${line} };\n`;
     const first = await run(add, t);
     expect(first, JSON.stringify(first)).toMatchObject({ status: 'pass' });
-    return restsOnExitCodes(first.exits, (control) => run(add, t, { control, timeoutMs: 4000 }));
+    return restsOnExitCodes(first, (control) => run(add, t, { control, timeoutMs: 4000 }));
   };
   const OK = "['node', '-e', '0']";
   const SAY5 = "['node', '-e', 'console.log(5)']";
@@ -196,31 +196,59 @@ describe('harness runtime (host processes)', () => {
     [true, `require('fs').mkdirSync(require('path').join(process.cwd(), 'once')); const r = await exec(${OK}); assert.strictEqual(r.code, 0);`],
     [true, `const v = await exec(${SAY5}); assert.match(v.stdout, /5/); const r = await exec(${OK}); assert.strictEqual(r.code, 0);`],
     [false, `const r = await exec(${SAY5}); assert.strictEqual(r.code, 0); assert.strictEqual(r.stdout.trim(), '5');`],
-    [false, `const r = await exec(${OK}); assert.strictEqual(r.code, 0); assert.strictEqual(r.stdout, '');`],
+    // U: expecting nothing is evidence of nothing.
+    [true, `const r = await exec(${OK}); assert.strictEqual(r.code, 0); assert.strictEqual(r.stdout, '');`],
+    [true, `const r = await exec(${OK}); assert.strictEqual(r.stdout, '');`],
+    [true, `const r = await exec(${OK}); assert.ok(!r.stderr.trim());`],
+    [false, `const r = await exec(${SAY5}); assert.strictEqual(r.stderr, ''); assert.strictEqual(r.stdout, '5\\n');`],
+    // T: in a test that depends on the exit code, nothing else may rest on the command's side effects.
+    [true, "const c = ['node', '-e', 'require(\"fs\").writeFileSync(\"m\",\"1\");console.log(7)']; for (let k = 0; k < 2; k++) { const b = await exec(c); assert.strictEqual(b.code, 0); assert.match(b.stdout, /7/); } assert.strictEqual(await call('src/add.js', 'gate', 2, 3), 5);"],
+    [false, "const c = ['node', '-e', 'require(\"fs\").writeFileSync(\"m\",\"1\");console.log(7)']; for (let k = 0; k < 2; k++) { const b = await exec(c); assert.match(b.stdout, /7/); } assert.strictEqual(await call('src/add.js', 'gate', 2, 3), 5);"],
+    [false, `for (let k = 0; k < 2; k++) { const b = await exec(${SAY5}); assert.strictEqual(b.code, 0); assert.match(b.stdout, /5/); } assert.strictEqual(await call('src/add.js', null, 1, 2), 3);`],
+    [true, "const b = await exec(['node', '-e', 'require(\"fs\").writeFileSync(\"m\",\"1\")']); assert.strictEqual(b.code, 0); assert.strictEqual(await call('src/add.js', 'gate', 2, 3), 5);"],
+    [true, "const b = await exec(['node', '-e', 'require(\"fs\").writeFileSync(\"m\",\"1\");console.log(7)']); assert.strictEqual(b.code, 0); assert.match(b.stdout, /7/); assert.strictEqual(await call('src/add.js', 'gate', 2, 3), 5);"],
+    [false, "const b = await exec(['node', '-e', 'require(\"fs\").writeFileSync(\"m\",\"1\");console.log(7)']); assert.match(b.stdout, /7/); assert.strictEqual(await call('src/add.js', 'gate', 2, 3), 5);"],
+    [false, `const v = await exec(${SAY5}); assert.deepStrictEqual({ ...v }, { code: 0, signal: null, stdout: '5\\n', stderr: '' }); assert.strictEqual(await call('src/add.js', null, 1, 2), 3);`],
     [false, "const r = await exec(['node', '-e', 'console.log(JSON.stringify({code:7}))']); assert.strictEqual(JSON.parse(r.stdout).code, 7);"],
     [false, `await exec(${OK}); assert.strictEqual(await call('src/add.js', null, 1, 2), 3);`],
-    [false, "const b = await exec(['node', '-e', 'require(\"fs\").writeFileSync(\"out.js\",\"module.exports=()=>9\")']); assert.strictEqual(b.code, 0); assert.strictEqual(await call('out.js', null), 9);"],
+    [false, "await exec(['node', '-e', 'require(\"fs\").writeFileSync(\"out.js\",\"module.exports=()=>9\")']); assert.strictEqual(await call('out.js', null), 9);"],
+    [true, "const b = await exec(['node', '-e', 'require(\"fs\").writeFileSync(\"out.js\",\"module.exports=()=>9\")']); assert.strictEqual(b.code, 0); assert.strictEqual(await call('out.js', null), 9);"],
     [false, "assert.strictEqual(await call('src/add.js', null, 1, 2), 3);"],
   ])('restsOnExitCodes=%s for: %s', async (expected, line) => {
     expect(await weak(line)).toBe(expected);
   });
 
   it('restsOnExitCodes fails closed when a replay is not repeatable, crashes, or gives no report', async () => {
-    const out = (status: HarnessOutcome['status'], category: string | null): HarnessOutcome => ({ status, category, assertions: 1, exits: [0], harnessExit: 0, harnessStderr: '', workerStderr: '' });
+    const out = (status: HarnessOutcome['status'], category: string | null): HarnessOutcome => ({ status, category, assertions: 1, exits: [0], outputs: [{ stdout: '5', stderr: '' }], harnessExit: 0, harnessStderr: '', workerStderr: '' });
     const pass = out('pass', null);
-    expect(await restsOnExitCodes([0], async () => out('error', 'error'))).toBe(true); // baseline does not repeat
+    expect(await restsOnExitCodes(pass, async () => out('error', 'error'))).toBe(true); // baseline does not repeat
     for (const bad of [out('timeout', null), out('error', null), out('error', 'worker_closed'), out('error', 'module_refused'), out('error', 'protocol_error')]) {
-      expect(await restsOnExitCodes([0], async (c) => (c === null ? pass : bad)), bad.category ?? bad.status).toBe(true);
+      expect(await restsOnExitCodes(pass, async (c) => (c === null ? pass : bad)), bad.category ?? bad.status).toBe(true);
     }
     for (const good of [out('assertion_failed', 'assertion_failed'), out('error', 'error'), out('error', 'load_failed')]) {
-      expect(await restsOnExitCodes([0], async (c) => (c === null ? pass : good)), good.category!).toBe(false);
+      // Blank output breaks the test; its recorded output, without running the command, does not.
+      expect(await restsOnExitCodes(pass, async (c) => (c === null || c.stdout === '5' ? pass : good)), good.category!).toBe(false);
     }
-    expect(await restsOnExitCodes([], async () => out('error', null))).toBe(false); // no exec, nothing to replay
+    expect(await restsOnExitCodes({ ...pass, exits: [], outputs: [] }, async () => out('error', null))).toBe(false); // no exec, nothing to replay
+    // Recorded output too large to keep: cannot tell output from side effects, so a code-dependent test fails closed.
+    expect(await restsOnExitCodes({ ...pass, outputs: [null] }, async (c) => (c === null ? pass : out('assertion_failed', 'assertion_failed')))).toBe(true);
   });
 
   it('a controlled exec is never sent to the worker', async () => {
     const t = "module.exports = async ({ exec, assert }) => { const r = await exec(['node', '-e', 'console.log(1)']); assert.strictEqual([r.code, r.stdout, r.stderr].join('|'), '7|zz|zz'); };\n";
-    expect(await run('module.exports = 0;', t, { control: { exec: 0, code: 7, output: 'zz' } })).toMatchObject({ status: 'pass', exits: [7] });
+    expect(await run('module.exports = 0;', t, { control: { exec: 0, code: 7, stdout: 'zz', stderr: 'zz', run: false } })).toMatchObject({ status: 'pass', exits: [7] });
+  });
+
+  it('a controlled exec can also run for real with only its exit code changed', async () => {
+    const t = "module.exports = async ({ exec, assert }) => { const r = await exec(['node', '-e', 'console.log(1)']); assert.strictEqual([r.code, r.stdout].join('|'), '7|1\\n'); };\n";
+    expect(await run('module.exports = 0;', t, { control: { exec: 0, code: 7, stdout: '', stderr: '', run: true } })).toMatchObject({ status: 'pass' });
+  });
+
+  it('reports recorded outputs, and null once they are too large', async () => {
+    const t = (n: number) => `module.exports = async ({ exec, assert }) => { const r = await exec(['node', '-e', 'process.stdout.write("x".repeat(${n}))']); assert.strictEqual(r.stdout.length, ${n}); };\n`;
+    expect((await run('module.exports = 0;', t(3))).outputs).toEqual([{ stdout: 'xxx', stderr: '' }]);
+    expect(await run('module.exports = 0;', t(200_000))).toMatchObject({ status: 'pass' });
+    expect((await run('module.exports = 0;', t(400_000))).outputs).toEqual([null]);
   });
 
   // ---- Defect P (Low): the four string-execution forms QA found open.

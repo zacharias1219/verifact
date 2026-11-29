@@ -137,13 +137,26 @@ describe('exit-code-only hidden tests (Chief ruling)', () => {
     "const { stdout } = await exec(['node', 'cli.js']); const out = JSON.parse(stdout); assert.strictEqual(out.code, 'OK');",
     "await exec(['node', 'build.js']); const res = await call('dist/out.js', null); assert.strictEqual(res.status, 'built');",
     "const r = JSON.parse((await exec(['node', 'cli.js'])).stdout); assert.strictEqual(r.code, 0);",
-    "const r = await exec(['node', 'cli.js']); assert.strictEqual(r.code, 0); assert.strictEqual(r.stdout, '');",
+    "const r = await exec(['node', 'cli.js']); assert.strictEqual(r.stdout, '0');",
+    "const r = await exec(['node', 'cli.js']); assert.strictEqual(r.stderr, ''); assert.strictEqual(r.stdout, 'x');",
+    "const r = await exec(['node', 'cli.js']); assert.notStrictEqual(r.stdout, '');",
+    "const x = await call('a.js', null); assert.strictEqual(x.stdout, ''); await exec(['true']);",
     "const r = await exec(['node', 'cli.js']); const lines = r.stdout.split('\\n'); assert.strictEqual(lines.length, 2);",
     "const rs = await Promise.all([exec(['a']), exec(['b'])]); assert.deepStrictEqual(rs.map((r) => r.code), [0, 0]); assert.match(rs[0].stdout, /x/);",
     "const e = await call('x.js', null); assert.strictEqual(e.signal, 'up'); await exec(['true']);",
     "const r = await exec(['node', 'cli.js']); assert.strictEqual(/code (\\d)/.exec(r.stdout)[1], '0');",
   ])('accepts: %s', (line) => {
     expect(validateDrafts({ tests: [t(line)] })).toHaveLength(1);
+  });
+
+  // QA defect U: expecting nothing is the same as expecting an exit code.
+  it.each([
+    "const r = await exec(['node', 'cli.js']); assert.strictEqual(r.code, 0); assert.strictEqual(r.stdout, '');",
+    "const r = await exec(['node', 'cli.js']); assert.strictEqual(r.stdout, '', r.stderr);",
+    "const { stdout, code } = await exec(['node', 'cli.js']); assert.equal(stdout.trim(), ''); assert.equal(code, 0);",
+    "const r = await exec(['node', 'cli.js']); assert.ok(!r.stderr); assert.strictEqual(r.stdout.length, 0);",
+  ])('refuses a draft that only expects empty output: %s', (line) => {
+    expect(() => validateDrafts({ tests: [t(line), draft('pos')].slice(0, 1) })).toThrow(/empty output/i);
   });
 
   it('rejects only the bad draft and reports why; the human-approved set is still all or nothing', async () => {
@@ -207,6 +220,9 @@ describe('exit-code-only hidden tests (Chief ruling)', () => {
     expect(prompt).toMatch(/process\.exit|crash/i);
     expect(prompt).toMatch(/at least one positive test/i);
     expect(prompt).toMatch(/clean copy/i);
+    expect(prompt).toMatch(/non-empty/i);
+    expect(prompt).toMatch(/visible checks or other tests/i);
+    expect(prompt).toMatch(/changes state/i);
   });
 });
 

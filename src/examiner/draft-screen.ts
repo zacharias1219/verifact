@@ -1,10 +1,10 @@
 /**
- * Early, readable screening of hidden test drafts (QA PR #4 defects Q and R). Text-based and deliberately
- * narrow: a draft is refused only when every assertion checks an exec exit code itself. The Judge's replay of
+ * Early, readable screening of hidden test drafts (QA PR #4 defects Q, R, and U). Text-based and
+ * deliberately narrow: a draft is refused only when every assertion checks an exec exit code or an empty output. The Judge's replay of
  * each exec is what decides at run time; this only spares the reviewer a test that could never count.
  */
 
-/** Blank out strings, templates, regular expressions, and comments, so only code structure remains. */
+/** Blank out strings, templates, regular expressions, and comments, so only code structure and emptiness remain. */
 function maskLiterals(src: string): string {
   const s = src.replace(/\[\s*(['"])(code|signal|stderr|stdout)\1\s*\]/g, '.$2');
   let out = '';
@@ -19,8 +19,9 @@ function maskLiterals(src: string): string {
       i = end === -1 ? s.length : end + 1;
       out += ' ';
     } else if (c === '"' || c === "'" || c === '`') {
-      for (i++; i < s.length && s[i] !== c; i++) if (s[i] === '\\') i++;
-      out += '""';
+      const start = ++i;
+      for (; i < s.length && s[i] !== c; i++) if (s[i] === '\\') i++;
+      out += i > start ? '"0"' : '""';
     } else if (c === '/' && /(^|[(,=:[!&|?{};+\-*%<>~^]|\breturn|\btypeof)\s*$/.test(out)) {
       let inClass = false;
       for (i++; i < s.length && (inClass || s[i] !== '/') && s[i] !== '\n'; i++) {
@@ -29,7 +30,7 @@ function maskLiterals(src: string): string {
         else if (s[i] === ']') inClass = false;
       }
       while (/[a-z]/.test(s[i + 1] ?? '')) i++;
-      out += '""';
+      out += '"0"';
     } else out += c;
   }
   return out;
@@ -66,12 +67,18 @@ const isLiteral = (e: string) => LITERAL.test(e);
 /** An expression made of `token` and literals only. */
 const isOnly = (token: string, e: string) => e.includes(token) && isLiteral(e.split(token).join(' '));
 
+const TEXT = String.raw`(?:OUT__|ERR__)(?:\s*\.\s*trim(?:Start|End)?\s*\(\s*\))?`;
+const OUTPUT = new RegExp(`^${TEXT}$`);
+const OUTPUTS = new RegExp(String.raw`^${TEXT}(?:\s*\+\s*${TEXT})*$`);
+const LENGTH = new RegExp(String.raw`^${TEXT}\s*\.\s*length$`);
+const IS_EMPTY = new RegExp(String.raw`^(?:!\s*${TEXT}|${TEXT}\s*={2,3}\s*""|${TEXT}\s*\.\s*length\s*={2,3}\s*0)$`);
+
 interface Assertion {
   method: string;
   values: string[];
 }
 
-/** Assertions with exec exit codes rewritten to CODE__ and exec stderr to ERR__, message arguments dropped. */
+/** Assertions with exec exit codes rewritten to CODE__, stdout to OUT__, stderr to ERR__; message arguments dropped. */
 function assertionsOf(content: string): { usesExec: boolean; assertions: Assertion[] } {
   let code = maskLiterals(content);
   const usesExec = /\bexec\s*\(/.test(code);
@@ -80,7 +87,7 @@ function assertionsOf(content: string): { usesExec: boolean; assertions: Asserti
     if (end === -1) break;
     code = `${code.slice(0, m.index)}EXEC__${code.slice(end)}`;
   }
-  code = code.replace(/\(\s*EXEC__\s*\)\s*\.\s*(code|signal)\b/g, ' CODE__ ').replace(/\(\s*EXEC__\s*\)\s*\.\s*stderr\b/g, ' ERR__ ');
+  code = code.replace(/\(\s*EXEC__\s*\)\s*\.\s*(code|signal)\b/g, ' CODE__ ').replace(/\(\s*EXEC__\s*\)\s*\.\s*stderr\b/g, ' ERR__ ').replace(/\(\s*EXEC__\s*\)\s*\.\s*stdout\b/g, ' OUT__ ');
 
   const rename = (name: string, token: string) => {
     code = code.replace(new RegExp(`(?<![.\\w$])${name}\\b(?!\\s*:)(?!\\s*=[^=])`, 'g'), ` ${token} `);
@@ -93,18 +100,20 @@ function assertionsOf(content: string): { usesExec: boolean; assertions: Asserti
       if (!/^[\w$]+$/.test(name)) continue;
       if (prop === 'code' || prop === 'signal') rename(esc(name), 'CODE__');
       else if (prop === 'stderr') rename(esc(name), 'ERR__');
+      else if (prop === 'stdout') rename(esc(name), 'OUT__');
     }
   }
   for (const m of [...code.matchAll(/\b([\w$]+)\s*=\s*EXEC__(?!\s*[.[?])/g)]) {
     const v = esc(m[1]!);
     // Reassigned to something else, or shadowed by a parameter: leave it to the Judge.
     if (new RegExp(`(?<![.\\w$])${v}\\s*=(?![=>])(?!\\s*EXEC__)`).test(code) || new RegExp(`(?<![.\\w$])${v}\\s*\\)?\\s*=>`).test(code)) continue;
-    code = code.replace(new RegExp(`(?<![.\\w$])${v}\\s*\\??\\.\\s*(?:code|signal)\\b(?!\\s*\\()`, 'g'), ' CODE__ ').replace(new RegExp(`(?<![.\\w$])${v}\\s*\\??\\.\\s*stderr\\b`, 'g'), ' ERR__ ');
+    code = code.replace(new RegExp(`(?<![.\\w$])${v}\\s*\\??\\.\\s*(?:code|signal)\\b(?!\\s*\\()`, 'g'), ' CODE__ ').replace(new RegExp(`(?<![.\\w$])${v}\\s*\\??\\.\\s*stderr\\b`, 'g'), ' ERR__ ').replace(new RegExp(`(?<![.\\w$])${v}\\s*\\??\\.\\s*stdout\\b`, 'g'), ' OUT__ ');
   }
   for (let pass = 0; pass < 3; pass++) {
     for (const m of [...code.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=\s*([^;\n]+)/g)]) {
       if (isOnly('CODE__', m[2]!)) rename(esc(m[1]!), 'CODE__');
-      else if (isOnly('ERR__', m[2]!)) rename(esc(m[1]!), 'ERR__');
+      else if (OUTPUT.test(m[2]!.trim())) rename(esc(m[1]!), m[2]!.includes('OUT__') ? 'OUT__' : 'ERR__');
+      else if (isOnly('ERR__', m[2]!)) rename(esc(m[1]!), 'ERRX__');
     }
   }
 
@@ -120,12 +129,22 @@ function assertionsOf(content: string): { usesExec: boolean; assertions: Asserti
   return { usesExec, assertions };
 }
 
+/** Compares an exec's output with nothing: an empty string, or a length of zero. */
+const comparesEmpty = (a: Assertion) => {
+  const [x = '', y = ''] = a.values;
+  return [[x, y], [y, x]].some(([p, q]) => (OUTPUTS.test(p!) && q === '""') || (LENGTH.test(p!) && q === '0'));
+};
+/** QA defect U: the assertion only expects an exec to print nothing. */
+const expectsEmpty = (a: Assertion) => (/^(?:deep)?(?:strict)?equal$/i.test(a.method) && comparesEmpty(a)) || (a.method === 'ok' && IS_EMPTY.test(a.values[0] ?? ''));
+/** The assertion expects an exec's stdout to be non-empty, which is a positive claim. */
+const expectsOutput = (a: Assertion) => /^not(?:deep)?(?:strict)?equal$/i.test(a.method) && comparesEmpty(a) && a.values.some((v) => v.includes('OUT__'));
+
 const about = (token: string, a: Assertion) => a.values.some((v) => isOnly(token, v)) && a.values.every((v) => isOnly(token, v) || isLiteral(v));
 
-/** True when the draft uses exec and every assertion in it checks an exec exit code itself. */
+/** True when the draft uses exec and every assertion in it checks an exec exit code or an empty exec output. */
 export function checksOnlyExitCodes(content: string): boolean {
   const { usesExec, assertions } = assertionsOf(content);
-  return usesExec && assertions.length > 0 && assertions.every((a) => about('CODE__', a));
+  return usesExec && assertions.length > 0 && assertions.every((a) => about('CODE__', a) || expectsEmpty(a));
 }
 
 /** True when some assertion checks an exec exit code (worth a note to the reviewer). */
@@ -137,9 +156,9 @@ const NEGATIVE = /^(?:rejects|throws|doesNotMatch|doesNotReject|doesNotThrow|ifE
 
 /**
  * True when assertions were recognized across the suite and none is positive: each is a negative form, an exec
- * exit code, or an exec's stderr. Such a suite can pass with the feature missing.
+ * exit code, an exec's stderr, or an empty output. Such a suite can pass with the feature missing.
  */
 export function lacksPositiveAssertion(contents: readonly string[]): boolean {
   const all = contents.flatMap((c) => assertionsOf(c).assertions);
-  return all.length > 0 && all.every((a) => NEGATIVE.test(a.method) || about('CODE__', a) || about('ERR__', a));
+  return all.length > 0 && all.every((a) => !expectsOutput(a) && (NEGATIVE.test(a.method) || expectsEmpty(a) || about('CODE__', a) || about('ERR__', a) || about('ERRX__', a)));
 }

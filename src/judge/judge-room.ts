@@ -322,7 +322,7 @@ export async function runJudge(o: {
         if (left <= 0) return { ...out, status: 'timeout', category: null }; // out of time: fails closed
         return attempt(t, Math.min(testTimeout, left, Math.max(10_000, elapsed * 3)), control);
       };
-      if (await restsOnExitCodes(out.exits, replay)) restingOnExitCodes.push(t.id);
+      if (await restsOnExitCodes(out, replay)) restingOnExitCodes.push(t.id);
     }
 
     // 6. Guard writes the nonce-bound verdict; only that file is parsed.
@@ -331,7 +331,7 @@ export async function runJudge(o: {
     await o.driver.copyOut(h, `${JUDGE_PATHS.judge}/verdict.json`, verdictFile);
     const parsed = parseVerdict({ verdictJson: readFileSync(verdictFile, 'utf8'), nonce, expectedVisible, expectedHidden });
     if (parsed.verdict === 'pass' && restingOnExitCodes.length > 0) {
-      return cnc(`${restingOnExitCodes.length} hidden test(s) rest on an exit code alone (or could not be replayed): no evidence, whatever else passed`);
+      return cnc(`${restingOnExitCodes.length} hidden test(s) rest on an exit code, an empty output, or a side effect of a command whose exit code they check (or could not be replayed): no evidence, whatever else passed`);
     }
     return finish(parsed);
   } catch (e) {

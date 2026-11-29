@@ -165,14 +165,22 @@ const rpc = (m) => {
 };
 const call = (module, exportName, ...args) => rpc({ op: 'call', module, export: exportName == null ? null : exportName, args });
 const get = (module, exportName) => rpc({ op: 'get', module, export: exportName == null ? null : exportName });
-const exits = [];
+const exits = [], outputs = [];
 const exec = (cmd, opts) => {
   if (!Array.isArray(cmd) || cmd.length === 0 || !cmd.every((a) => typeof a === 'string')) fault('bad_request');
   const i = exits.push(0) - 1;
-  // Replay: this command is a program that only exits. It is not run, so it leaves no output and no state.
-  if (control !== null && control.exec === i) { exits[i] = control.code; return Promise.resolve({ code: control.code, signal: null, stdout: control.output, stderr: control.output }); }
-  return rpc({ op: 'exec', cmd, input: (opts && opts.input) || '', timeoutMs: (opts && opts.timeoutMs) || 60000 }).then((r) => { exits[i] = r && r.code; return r; });
+  outputs[i] = null;
+  // Replay: a controlled command is not run, so it leaves no state; it only exits and prints what the host says.
+  const c = control === null ? undefined : [control].concat(control.with || []).find((x) => x.exec === i);
+  if (c !== undefined && !c.run) { exits[i] = c.code; return Promise.resolve({ code: c.code, signal: null, stdout: c.stdout, stderr: c.stderr }); }
+  return rpc({ op: 'exec', cmd, input: (opts && opts.input) || '', timeoutMs: (opts && opts.timeoutMs) || 60000 }).then((r) => {
+    exits[i] = r && r.code;
+    if (r && typeof r.stdout === 'string' && typeof r.stderr === 'string') outputs[i] = { stdout: r.stdout, stderr: r.stderr };
+    return c === undefined ? r : Object.assign({}, r, { code: c.code });
+  });
 };
+/** Outputs as reported to the host: entries past the size limit are null. */
+const recorded = () => { let left = 256 * 1024; return outputs.map((x) => { left -= _stringify(x).length; return left < 0 ? null : x; }); };
 const counted = (v) => { assertions++; return v; };
 const track = (f, self) => (...a) => { const r = f.apply(self, a); return r && typeof r.then === 'function' ? r.then(counted) : counted(r); };
 const makeAssert = (lib) => {
@@ -210,7 +218,7 @@ async function start() {
     if (refused) return finish({ ok: false, category: 'module_refused', assertions }); // also when the test swallowed it
     if (protocolError) return finish({ ok: false, category: 'protocol_error', assertions });
     if (assertions === 0) return finish({ ok: false, category: 'no_assertions', assertions });
-    finish({ ok: true, assertions, exits });
+    finish({ ok: true, assertions, exits, outputs: recorded() });
   } catch (e) {
     if (refused) return finish({ ok: false, category: 'module_refused', assertions });
     finish({ ok: false, category: e && (e instanceof AssertionErrorType || e.code === 'ERR_ASSERTION') ? 'assertion_failed' : 'error', assertions });
@@ -256,20 +264,31 @@ export interface HarnessOutcome {
   category: string | null;
   /** Exit code of each exec, in call order (passing reports only). */
   exits: number[];
+  /** What each exec printed, parallel to `exits`; null when it was too large to keep or malformed. */
+  outputs: (ExecOutput | null)[];
   harnessExit: number | null;
   /** Host-side diagnostics only; never sent to the Builder. */
   harnessStderr: string;
   workerStderr: string;
 }
 
-/** Replay one exec, by call order, as a program that prints `output` and exits with `code`. */
-export interface ExecControl {
-  exec: number;
-  code: number;
-  output: string;
+export interface ExecOutput {
+  stdout: string;
+  stderr: string;
 }
 
-const MAX_CAPTURE = 64 * 1024;
+/** Replay of one exec, by call order. */
+export interface ExecControl extends ExecOutput {
+  exec: number;
+  code: number;
+  /** false: do not run it, answer with this output and code. true: run it and change only its code. */
+  run: boolean;
+  /** Further execs controlled in the same replay. */
+  with?: ExecControl[];
+}
+
+/** Larger than any report: recorded outputs are limited to 256 KB of JSON. */
+const MAX_CAPTURE = 1024 * 1024;
 
 /**
  * Wire one harness and one worker: token first, then harness stdout -> worker stdin and worker stdout ->
@@ -321,12 +340,12 @@ export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; to
   ]);
   clearTimeout(grace);
 
-  const base = { category: null as string | null, exits: [] as number[], harnessExit, harnessStderr: harnessStderr.slice(-4000), workerStderr: workerStderr.slice(-4000) };
+  const base = { category: null as string | null, exits: [] as number[], outputs: [] as (ExecOutput | null)[], harnessExit, harnessStderr: harnessStderr.slice(-4000), workerStderr: workerStderr.slice(-4000) };
   if (timedOut) return { status: 'timeout', assertions: 0, ...base };
   const lines = harnessStderr.split(/\r?\n/).filter((l) => l.startsWith(`VF-HARNESS-RESULT ${o.token} `));
   if (lines.length !== 1) return { status: 'error', assertions: 0, ...base };
   if (workerGone) return { status: 'error', assertions: 0, ...base };
-  let r: { ok?: unknown; assertions?: unknown; category?: unknown; exits?: unknown };
+  let r: { ok?: unknown; assertions?: unknown; category?: unknown; exits?: unknown; outputs?: unknown };
   try {
     r = JSON.parse(lines[0]!.slice(`VF-HARNESS-RESULT ${o.token} `.length)) as typeof r;
   } catch {
@@ -334,34 +353,72 @@ export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; to
   }
   const assertions = Number.isSafeInteger(r.assertions) ? (r.assertions as number) : 0;
   const exits = Array.isArray(r.exits) && r.exits.every((c) => Number.isSafeInteger(c)) ? (r.exits as number[]) : null;
-  if (r.ok === true && assertions > 0 && harnessExit === 0 && exits !== null) return { status: 'pass', assertions, ...base, exits };
+  if (r.ok === true && assertions > 0 && harnessExit === 0 && exits !== null) {
+    const raw: unknown[] = Array.isArray(r.outputs) ? r.outputs : [];
+    return { status: 'pass', assertions, ...base, exits, outputs: exits.map((_c, i) => asOutput(raw[i])) };
+  }
   const category = typeof r.category === 'string' ? r.category : null;
   return { status: category === 'assertion_failed' ? 'assertion_failed' : 'error', assertions, ...base, category };
+}
+
+function asOutput(x: unknown): ExecOutput | null {
+  const v = x as Partial<ExecOutput> | null | undefined;
+  return v && typeof v.stdout === 'string' && typeof v.stderr === 'string' ? { stdout: v.stdout, stderr: v.stderr } : null;
 }
 
 /** Replay endings that show the test used what the command produced: it asserted, threw, or missed its state. */
 const EVIDENCE = new Set(['assertion_failed', 'error', 'no_assertions', 'load_failed', 'bad_target', 'exec_failed']);
 
 /**
- * Chief ruling on QA defect Q: an exit code carries no evidence. For each exec of a passing test, replay the test
- * with that command replaced by a program that only exits with the same code, printing nothing and then a random
- * line. If the test still passes either way and does depend on the code, the code was its only evidence.
+ * Chief rulings on QA defects Q, T, and U: an exit code, an empty output, and a command's side effects in a test
+ * that also depends on its exit code carry no evidence. For each exec of a passing test, replay the test with that
+ * command not run:
+ * - it only exits with the same code. Still passing means its output is unused, so the code must be unused too, and
+ *   the test must also accept a random output line; expecting emptiness is not evidence (Q, U);
+ * - otherwise it prints what it printed before. Still passing means its output is the evidence. If not, the test
+ *   rests on its side effects, which is accepted only when the test does not depend on its exit code (T).
+ * Last, all commands that passed alone are left out together, so two of them cannot vouch for each other's effects.
  * Fails closed: an unrepeatable test, a crash, a timeout, or a missing report counts as resting on exit codes.
  */
-export async function restsOnExitCodes(exits: readonly number[], replay: (control: ExecControl | null) => Promise<HarnessOutcome>): Promise<boolean> {
-  if (exits.length === 0) return false;
-  const run = async (exec: number, code: number, output: string): Promise<'pass' | 'evidence' | 'unknown'> => {
-    const r = await replay({ exec, code, output });
+export async function restsOnExitCodes(first: Pick<HarnessOutcome, 'exits' | 'outputs'>, replay: (control: ExecControl | null) => Promise<HarnessOutcome>): Promise<boolean> {
+  if (first.exits.length === 0) return false;
+  const run = async (control: ExecControl): Promise<'pass' | 'evidence' | 'unknown'> => {
+    const r = await replay(control);
     if (r.status === 'pass') return 'pass';
     return r.category !== null && EVIDENCE.has(r.category) ? 'evidence' : 'unknown';
   };
-  for (const [i, code] of exits.entries()) {
-    const blank = await run(i, code, '');
-    if (blank === 'evidence') continue;
-    const noise = blank === 'pass' ? await run(i, code, `vf-${randomBytes(8).toString('hex')}`) : 'unknown';
-    if (noise === 'evidence') continue;
-    if (noise === 'unknown') return true;
-    for (const other of [code === 0 ? 1 : 0, code === 213 ? 214 : 213]) if ((await run(i, other, '')) !== 'pass') return true;
+  const dependsOnCode = async (exec: number, code: number, really: boolean): Promise<boolean> => {
+    for (const other of [code === 0 ? 1 : 0, code === 213 ? 214 : 213]) {
+      if ((await run({ exec, code: other, stdout: '', stderr: '', run: really })) !== 'pass') return true;
+    }
+    return false;
+  };
+  const left: ExecControl[] = []; // commands the test passes without, one at a time
+  const printing: ExecControl[] = []; // those of them whose output is used
+  for (const [i, code] of first.exits.entries()) {
+    const silent: ExecControl = { exec: i, code, stdout: '', stderr: '', run: false };
+    const blank = await run(silent);
+    if (blank === 'unknown') return true;
+    if (blank === 'pass') {
+      const line = `vf-${randomBytes(8).toString('hex')}`;
+      if ((await run({ ...silent, stdout: line, stderr: line })) !== 'pass') return true;
+      if (await dependsOnCode(i, code, false)) return true;
+      left.push(silent);
+      continue;
+    }
+    const output = first.outputs[i] ?? null;
+    const same: ExecControl | null = output && { ...silent, ...output };
+    const replayed = same === null ? 'evidence' : await run(same);
+    if (replayed === 'unknown') return true;
+    if (same !== null && replayed === 'pass') {
+      left.push(same);
+      printing.push(same);
+    } else if (await dependsOnCode(i, code, true)) return true;
+  }
+  if (left.length > 1) {
+    const together = await run({ ...left[0]!, with: left.slice(1) });
+    if (together === 'unknown') return true;
+    if (together !== 'pass') for (const c of printing) if (await dependsOnCode(c.exec, c.code, true)) return true;
   }
   // Last, so behaviour that changes as the run goes on cannot pass for evidence.
   return (await replay(null)).status !== 'pass';
