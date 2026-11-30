@@ -1,6 +1,6 @@
 # Rolling Handoff - verifact
-- Last Merged PR: PR #4 (Examiner room, offline Judge, strict verdict parser) at `330baa5`, merged on Richard's decision without a QA PASS
-- Current Branch / Active PR: `fix/pr4-defect-v-inspector` (defect V only, first PR #5 slice); V at strike 1 awaiting QA round 7; Q, R, S, T, U at strike 1; W (vacuous output assertions) open at strike 1, not touched here
+- Last Merged PR: PR #7 (threat model) at `31389ba`, after PR #5 slice 1 (defect V, inspector route only, QA PASS on `fbeb7cc`) at `34b8778`
+- Current Branch / Active PR: `feat/pr5-out-of-process-split` (PR #5 slice 2); V at strike 1 (the PASS closes the inspector route, not the class); Q, R, S, T, U, W at strike 1
 
 ## Delivered in PR #4
 - Examiner (AC-4): pre-copy-gated snapshot + task only; mock and Claude Code adapters; `screenDrafts` rejects single bad drafts with a reason (never the whole set, except duplicate ids or filenames); reviewer `warnings` and `rejected`; a suite with no positive assertion is refused; approval commits everything approved or nothing; write-once tamper-checked suite v2. Hidden tests are harness modules `module.exports = async ({ call, get, exec, assert }) => {...}`.
@@ -16,11 +16,12 @@
 - lint 0 problems; typecheck 0 errors; build OK; `npm test` 1379 passed, 142 skipped (Windows). Before the v4 rewrite of the V patches: `harness-runtime` 129 of 129 on Linux with Node 22 and 24
 - `tests/unit/debugger-attacks.test.ts`: every V attack patch returns 6 for add(2, 3) in plain Node; the same patch forges the answer in a worker without the guards and fails with them (signal routes run on macOS CI only)
 - At `68b5495`, before the rewrite: `VF_LIVE_DOCKER=1 npx vitest run` -> 1487 passed, 9 skipped (POSIX-only), 3 of 3 runs, about 9 minutes each; 0 leftover containers/networks
-- `tests/integration/judge-evidence-live.test.ts`: 65 live cases. The rewritten V patches have NOT run live yet (Chief hold until QA round 7 is done); the old ones were 15 of 18 red on `330baa5`
+- `tests/integration/judge-evidence-live.test.ts`: 65 live cases. QA ran the rewritten V patches live in round 7: red on `330baa5` src (15 of 18), 18 of 18 green on `fbeb7cc`
 
 ## Known Gaps (PR #5 items are in TASKS.md)
 - Measured, still `pass`: a marker stub in a test that does not check the exit code, when no ordinary call test covers that code; an exit(0) stub whose only check is `doesNotMatch` on stdout, beside a vouching test.
 - Measured, correct patch gets `could_not_check`: a command whose state is asserted together with its exit code (also a todo CLI read back by a second command).
+- Start-up windows (corrects every earlier note): the worker THREAD window is reachable and exploitable without the V guards, and closed by them (QA live: pass on `330baa5`, fail on `fbeb7cc`). Any "reachable but not exploitable" claim is withdrawn: probe E's unit result was an artifact, because it preloads `/workspace/src/evil-open.js`, which the unit workspace never creates. The worker PROCESS window (a signal before its handlers exist) is a separate, still open surface, not shown reachable by a patch.
 - V closes the inspector route only. Same-uid access to the worker through `/proc/<pid>/fd` and worker memory stays open and untested; it belongs to the out-of-process split (TASKS.md). Also open: a signal handler the code installs, `execve`, a native addon.
 - Each exec adds about 2 to 5 replays of roughly 1 s inside the 300 s Judge limit (20 CLI tests: 66 s). Draft checks are text-based. String-execution guard is in-process only. Lockdown verified on node:22-alpine only; "never settles" flake cause unproven.
 
