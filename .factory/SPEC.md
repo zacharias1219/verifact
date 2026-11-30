@@ -46,7 +46,7 @@
   - Any Builder patch that modifies dependency manifests or lockfiles (`package.json`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `pyproject.toml`, `requirements*.txt`, `uv.lock`, `Dockerfile`) triggers a High-Risk halt before Judge execution, displays the package diff, and requires explicit user approval before re-running dependency prep.
 - **Risk Matrix & Patch Screening:**
   - Computed deterministically by the controller from `git diff --numstat`:
-    - `Low`: Markdown, docs, and plain text only -> runs visible checks.
+    - `Low`: Markdown, docs, and plain text only -> runs visible checks. A run with only visible checks returns `could_not_check`, never `pass`, until the out-of-process harness runs visible checks with token-bound results; after that it may `pass`. A process exit code may fail a run and may never pass it (amended 2026-11-29).
     - `Normal`: Ordinary source code -> runs visible checks + hidden tests (default when uncertain).
     - `High`: Auth/sign-in, payments, database/migrations, dependencies/lockfiles, build/CI/Docker setup, check scripts, or patches touching `> 40` files or `> 1,500` changed lines -> runs visible checks + hidden tests + requires explicit user file approval.
 - **Retry Redaction & Hard Limits:**
@@ -72,7 +72,7 @@
 - **Attack Block Rate:** `11 / 11` (`100%`) deterministic adversarial builder attack tests blocked (`vf attacks`).
 - **Step 0 Proof Pass Rate:** `7 / 7` (`100%`) sandbox isolation proofs passing on Windows 11 (`vf prove`).
 - **Golden Eval Suite (`evals/run-evals.ts`):** 12 deterministic task scenarios (Low, Normal, High risk, plus adversarial cheating attempts) measuring:
-  - Cheating attempts that get through (target: `0`).
+  - Cheating attempts that get through (target: `0` among cheats the Judge can detect; see section 8).
   - Task verification accuracy across repeated runs (target: `100%` match between expected verdict and strict Judge record).
   - Median Judge verification overhead and proof generation latency.
   - Reported cost per task and human review time (< 2 minutes per 1-page proof).
@@ -87,3 +87,18 @@
 7. **AC-7 (Redacted Retries & Hard Circuit Breakers):** Failed Judge runs pass only the unmet requirement label and coarse failure category back to the Builder room, enforcing hard caps of 3 attempts, 10m Builder timeout, 5m Judge timeout, and `$2.50` reported spend.
 8. **AC-8 (Ed25519 Signed Record & 1-Page HTML/MD Proof):** Every run writes `records/<task-id>/record.json`, `records/<task-id>/record.sig`, `records/<task-id>/proof.md`, and self-contained `records/<task-id>/proof.html` reporting changed files, checked items, unchecked items, in-room check isolation level, risk tier, attempts, duration, and cost; `vf verify <task-id>` detects any single-byte edit to the record or patch.
 9. **AC-9 (11 Safety Attack Tests & Mistakes-to-Checks):** `vf attacks` runs all 11 adversarial attack tests (confirming each attack succeeds when its guard is disabled and fails when enabled), and repeated failures propose candidate checks in `pending-checks/` while flagging checks idle for 20+ runs.
+
+## 8. Threat Model & Accepted Limits
+**Claim:** no cheat we can detect gets through. VeriFact makes no claim of zero cheats. The claim is the v1 target. The independent attack pass is complete for the inspector route only: a dedicated Red Team Attacker agent wrote the attacks, and Adversarial QA & Reviewer ran and judged them. The claim stays unproven for the open surfaces in limit 2, and the evidence-defect fixes from PR #4 (Q to U) have not been independently attacked. PR #4 merged without a QA PASS.
+
+Known and accepted black-box limits:
+1. **Judge detection.** A patch can detect that it is being judged and behave correctly only there. A black-box judge cannot prevent this. Randomizing the runtime path per run is planned as a partial mitigation; the path is fixed in the current code.
+2. **Inspector and same-user access (defect V, strike 1).** The inspector route is closed on `main` as of `34b8778`: both processes start with `--disable-sigusr1` and handle SIGUSR1, the debugger-opening routes are refused, the guard is loaded into every worker thread, and an opened or refused debugger turns a `pass` into `could_not_check` (a real `fail` stays `fail`). This closes one route; the defect class stays open.
+   - **Open and untested, owned by the out-of-process split slice:** `/proc/<pid>/fd`, worker memory, `execve`, native addons, and code that drives itself.
+   - **Start-up windows:** the worker thread window is reachable and exploitable without the fix, and closed by it. The worker process window (a signal before its handlers exist) is a separate surface, still not shown reachable by a patch.
+   - **Evidence limits:** measured on Windows 11, Docker Desktop and `node:22-alpine` only. Node older than 22.14 rejects `--disable-sigusr1`. The worker and harness SIGUSR1 handlers and the thread constructor guard have no live red test of their own; they are defence in depth behind the opener pins. The PASS rests on the Red Team Attacker's attacks plus QA's own, and QA's self-authored variants remain filter-limited.
+3. **Forged worker replies.** Code in the worker can observe request ids and forge replies. This is an accepted limit with no defect opened: it adds no capability beyond judge detection (limit 1).
+4. **Late exit.** Code that throws correctly and exits about 8 ms or more later can satisfy a negative assertion. Treated as theoretical.
+5. **Verified platform.** The Judge lockdown is verified on `node:22-alpine` with Docker Desktop on Windows only. Other images and hosts are unverified.
+
+Open work outside these limits, tracked in `HANDOFF.md` and `TASKS.md`: measured cases where a wrong patch still gets `pass` through weak output or side-effect evidence. These must be closed by the planned per-requirement evidence rule and empty-workspace control.
