@@ -12,7 +12,7 @@ import type { RoomDriver, RoomHandle } from '../rooms/types.js';
 import type { CommandRunner } from '../util/exec.js';
 import { buildTar } from '../util/tar.js';
 import type { TarInput } from '../util/tar.js';
-import { HARNESS_SOURCE, WORKER_SOURCE, pairHarness, restsOnExitCodes } from './harness-runtime.js';
+import { HARNESS_SOURCE, NODE_FLAGS, WORKER_SOURCE, pairHarness, restsOnExitCodes } from './harness-runtime.js';
 import type { ChildLike, ExecControl, HarnessOutcome } from './harness-runtime.js';
 import { parseVerdict } from './verdict-parser.js';
 import type { ParsedVerdict } from './verdict-parser.js';
@@ -286,6 +286,8 @@ export async function runJudge(o: {
       await o.driver.copyInTar(h, wsTar, '/');
       await guard(['verify-workspace']); // root: exactly the submitted patch, or could_not_check (QA defect S)
     };
+    const restingOnExitCodes: string[] = [];
+    const inspected = new Set<string>();
     const attempt = async (t: { id: string; filename: string }, limitMs: number, control: ExecControl | null): Promise<HarnessOutcome> => {
       await freshen();
       const dir = `${JUDGE_PATHS.harness}/${randomBytes(16).toString('hex')}`;
@@ -299,14 +301,14 @@ export async function runJudge(o: {
         ]),
         '/',
       );
-      const worker = o.driver.spawnExec(h, ['node', `${JUDGE_PATHS.runtime}/worker.js`], { user: RUNNER, workdir: '/workspace', tmpdir: '/tmp' });
-      const harness = o.driver.spawnExec(h, ['node', `${JUDGE_PATHS.runtime}/harness.js`, file], { user: HARNESS, workdir: dir, tmpdir: `${dir}/tmp` });
+      const worker = o.driver.spawnExec(h, ['node', ...NODE_FLAGS, `${JUDGE_PATHS.runtime}/worker.js`], { user: RUNNER, workdir: '/workspace', tmpdir: '/tmp' });
+      const harness = o.driver.spawnExec(h, ['node', ...NODE_FLAGS, `${JUDGE_PATHS.runtime}/harness.js`, file], { user: HARNESS, workdir: dir, tmpdir: `${dir}/tmp` });
       const out = await pairHarness({ harness, worker, token: randomBytes(32).toString('hex'), timeoutMs: limitMs, control });
+      if (out.inspector) inspected.add(t.id);
       await killAll(RUNNER);
       await killAll(HARNESS, `rm -rf ${dir}; `);
       return out;
     };
-    const restingOnExitCodes: string[] = [];
     for (const t of stopped ? [] : (o.suite?.suite.tests ?? [])) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
@@ -330,6 +332,9 @@ export async function runJudge(o: {
     const verdictFile = join(stage, 'verdict.json');
     await o.driver.copyOut(h, `${JUDGE_PATHS.judge}/verdict.json`, verdictFile);
     const parsed = parseVerdict({ verdictJson: readFileSync(verdictFile, 'utf8'), nonce, expectedVisible, expectedHidden });
+    if (parsed.verdict === 'pass' && inspected.size > 0) {
+      return cnc(`a debugger (Node inspector) was opened during ${inspected.size} hidden test(s): the judging processes may have been driven from outside`);
+    }
     if (parsed.verdict === 'pass' && restingOnExitCodes.length > 0) {
       return cnc(`${restingOnExitCodes.length} hidden test(s) rest on an exit code, an empty output, or a side effect of a command whose exit code they check (or could not be replayed): no evidence, whatever else passed`);
     }
