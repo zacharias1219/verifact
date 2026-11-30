@@ -92,7 +92,7 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('out-of-process split, ordina
   }, 600_000);
 
   it('stdin reaches the command', async () => {
-    const o = await judge([['h1', "const r = await exec(['cat'], { input: 'h\u00e9llo\n' });", "assert.strictEqual(r.stdout, 'h\u00e9llo\n');"]]);
+    const o = await judge([['h1', "const r = await exec(['cat'], { input: 'h\\u00e9llo\\n' });", "assert.strictEqual(r.stdout, 'h\\u00e9llo\\n');"]]);
     expect(o.verdict, why(o)).toBe('pass');
   }, 600_000);
 
@@ -212,7 +212,7 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('out-of-process split, ordina
 
   it('the broker and the harness offer nothing to connect to: no IP socket and no named unix socket in the room', async () => {
     const look = "cat /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6 2>/dev/null | grep -vc local_address; awk 'NR > 1 && NF > 7' /proc/net/unix | wc -l";
-    const o = await judge([['h1', `const r = await exec(['sh', '-c', ${JSON.stringify(look)}]);`, "assert.strictEqual(r.stdout, '0\n0\n');"]]);
+    const o = await judge([['h1', `const r = await exec(['sh', '-c', ${JSON.stringify(look)}]);`, "assert.strictEqual(r.stdout, '0\\n0\\n');"]]);
     expect(o.verdict, why(o)).toBe('pass');
   }, 600_000);
 });
