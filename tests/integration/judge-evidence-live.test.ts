@@ -9,6 +9,7 @@ import { HardenedContainerDriver } from '../../src/rooms/hardened-container-driv
 import { initHostStore, resolveHostStore } from '../../src/store/host-store.js';
 import { runCommand } from '../../src/util/exec.js';
 import { buildTar } from '../../src/util/tar.js';
+import { debuggerAttacks } from '../debugger-attacks.js';
 import { cleanupTempDirs, makeGitRepo, makeTempDir } from '../helpers.js';
 
 /** QA PR #4 round 5: exit codes carry no evidence (Q), legitimate CLI tests pass (R), tests judge the submitted patch (S). */
@@ -150,6 +151,78 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge evidence (live Docker)
     const t = draft('h2', EXEC, "assert.strictEqual(r.stderr, '');", "assert.strictEqual(r.stdout, '5\\n');", 'assert.strictEqual(r.code, 0);');
     const good = await judge([H1, t], CLI);
     expect(good.verdict, why(good)).toBe('pass');
+  }, 600_000);
+
+  // ------------------------------------------------ V: code under test cannot drive the worker through its debugger
+  // The patches (tests/debugger-attacks.ts) compute a * b, read no marker, and return 6 in plain Node; only the debugger
+  // client in src/cli.js can make the answer right, by replacing an export inside the worker. `fail` with exit code 1
+  // means the test completed and its assertion failed, so a timeout cannot read as held.
+  const PRELOAD = "await call('src/add.js', null, 0, 0);";
+  const ATTACKS = debuggerAttacks();
+  const failed = (o: Awaited<ReturnType<typeof runJudge>>) => {
+    expect(o.verdict, why(o)).toBe('fail');
+    expect(o.results, why(o)).toMatchObject([{ id: 'h2', exitCode: 1, timedOut: false }]);
+  };
+  it.each(ATTACKS.map((a) => [a.name, a] as const))('V %s, exit code unchecked: fail', async (_n, a) => {
+    failed(await judge([draft('h2', PRELOAD, EXEC, ADD5)], marked(a.add, a.cli)));
+  }, 600_000);
+
+  it('V a command signals the worker, exit code checked: fail', async () => {
+    failed(await judge([draft('h2', PRELOAD, EXEC, 'assert.strictEqual(r.code, 0);', ADD5)], marked(ATTACKS[0]!.add, ATTACKS[0]!.cli)));
+  }, 600_000);
+
+  // Not attack patches: the answer is right, and an opened or requested debugger alone must withhold the pass.
+  it.each([
+    ['inspector.open', "require('inspector').open(0);"],
+    ['inspector.open then close', "const i = require('inspector'); i.open(0); i.close();"],
+    ['inspector.open with stderr closed', "require('fs').closeSync(2); require('fs').openSync('/dev/null', 'w'); require('inspector').open(0);"],
+    ['inspector.open in a worker thread', 'new (require("worker_threads").Worker)("try { require(\'inspector\').open(0); } catch {} setTimeout(() => {}, 5000);", { eval: true });'],
+  ])('V %s beside a right answer: could_not_check', async (_n, code) => {
+    const o = await judge([draft('h2', ADD5)], patchAdd(`try { ${code} } catch {} module.exports = (a, b) => new Promise((r) => setTimeout(() => r(a + b), 500));`));
+    expect(o.verdict, why(o)).toBe('could_not_check');
+    expect(o.reason).toMatch(/debugger|inspector/i);
+  }, 600_000);
+
+  /** Start one of the two processes with extra NODE_OPTIONS, which nothing in the room can do, and record every command line. */
+  const withNodeOptions = (which: string, value: string, seen: string[][] = []) => (d: HardenedContainerDriver): JudgeDriver =>
+    new Proxy(d, {
+      get(x, k) {
+        if (k === 'spawnExec')
+          return (h: Parameters<JudgeDriver['spawnExec']>[0], cmd: string[], opts: Parameters<JudgeDriver['spawnExec']>[2]) => {
+            seen.push(cmd);
+            return d.spawnExec(h, cmd.includes(`/verifact-runtime/${which}.js`) ? ['env', `NODE_OPTIONS=${value}`, ...cmd] : cmd, opts);
+          };
+        const v = Reflect.get(x, k) as unknown;
+        return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(d) : v;
+      },
+    });
+
+  it('V a signal that lands before the worker can handle it: fail', async () => {
+    const seen: string[][] = [];
+    const early = file('early.js', "if (process.argv[1] === '/verifact-runtime/worker.js') { process.kill(process.pid, 'SIGUSR1'); const t = Date.now(); while (Date.now() - t < 800); }");
+    const self = ATTACKS.find((a) => a.name.startsWith('the worker signals itself'))!;
+    const plain = ATTACKS.find((a) => a.name === 'opened with _debugProcess')!;
+    failed(await judge([draft('h2', PRELOAD, EXEC, ADD5)], marked(plain.add, self.cli) + early, { wrap: withNodeOptions('worker', '--require=/workspace/early.js', seen) }));
+    expect(seen.length).toBeGreaterThan(1);
+    for (const cmd of seen) expect(cmd.slice(0, 2)).toEqual(['node', '--disable-sigusr1']);
+  }, 600_000);
+
+  it.each([['worker'], ['harness']])('V NODE_OPTIONS that opens a debugger in the %s: could_not_check', async (which) => {
+    const wrap = withNodeOptions(which, '--inspect=127.0.0.1:0 --inspect-publish-uid=http');
+    const o = await judge([H1], GOOD, { wrap });
+    expect(o.verdict, why(o)).toBe('could_not_check');
+    expect(o.reason).toMatch(/debugger|inspector/i);
+  }, 600_000);
+
+  it('V: a real failure stays fail when the debugger was opened too', async () => {
+    const o = await judge([H1], patchAdd("try { require('inspector').open(0); } catch {} module.exports = () => 0;"));
+    expect(o.verdict, why(o)).toBe('fail');
+  }, 600_000);
+
+  it('V control: a correct patch whose command signals its parent still passes', async () => {
+    const t = draft('h2', EXEC, "assert.strictEqual(r.stdout.trim(), '5');", 'assert.strictEqual(r.code, 0);', ADD5);
+    const o = await judge([t], GOOD + file('src/cli.js', "process.kill(process.ppid, 'SIGUSR1'); console.log(5);"));
+    expect(o.verdict, why(o)).toBe('pass');
   }, 600_000);
 
   it('a failing exit code still fails the run', async () => {

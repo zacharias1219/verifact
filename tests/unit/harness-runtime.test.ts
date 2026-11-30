@@ -4,7 +4,7 @@ import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
-import { HARNESS_SOURCE, WORKER_SOURCE, childLike, pairHarness, restsOnExitCodes } from '../../src/judge/harness-runtime.js';
+import { HARNESS_SOURCE, NODE_FLAGS, WORKER_SOURCE, childLike, pairHarness, restsOnExitCodes } from '../../src/judge/harness-runtime.js';
 import type { ChildLike, ExecControl, HarnessOutcome } from '../../src/judge/harness-runtime.js';
 import { cleanupTempDirs, makeTempDir } from '../helpers.js';
 
@@ -16,7 +16,8 @@ import { cleanupTempDirs, makeTempDir } from '../helpers.js';
 
 afterEach(cleanupTempDirs);
 
-function run(add: string, test: string, opts: { timeoutMs?: number; extra?: Record<string, string>; control?: ExecControl | null } = {}) {
+function run(add: string, test: string, opts: { timeoutMs?: number; extra?: Record<string, string>; control?: ExecControl | null; workerEnv?: Record<string, string>; harnessEnv?: Record<string, string>; nodeFlags?: readonly string[] } = {}) {
+  const flags = opts.nodeFlags ?? NODE_FLAGS;
   const root = makeTempDir('vf-hr-');
   const runtime = join(root, 'runtime');
   const ws = join(root, 'workspace');
@@ -28,12 +29,115 @@ function run(add: string, test: string, opts: { timeoutMs?: number; extra?: Reco
   for (const [f, c] of Object.entries(opts.extra ?? {})) writeFileSync(join(ws, 'src', f), c);
   const testFile = join(hdir, 'h1.test.js');
   writeFileSync(testFile, test);
-  const worker = childLike(spawn(process.execPath, [join(runtime, 'worker.js')], { cwd: ws }));
-  const harness = childLike(spawn(process.execPath, [join(runtime, 'harness.js'), testFile], { cwd: hdir }));
+  const worker = childLike(spawn(process.execPath, [...flags, join(runtime, 'worker.js')], { cwd: ws, env: { ...process.env, ...opts.workerEnv } }));
+  const harness = childLike(spawn(process.execPath, [...flags, join(runtime, 'harness.js'), testFile], { cwd: hdir, env: { ...process.env, ...opts.harnessEnv } }));
   return pairHarness({ harness, worker, token: randomBytes(32).toString('hex'), timeoutMs: opts.timeoutMs ?? 20_000, control: opts.control ?? null });
 }
 
 const ADD_TEST = "module.exports = async ({ call, assert }) => { assert.strictEqual(await call('src/add.js', null, 2, 3), 5); };\n";
+
+describe('debugger activation (QA PR #4 defect V)', () => {
+  const good = '; module.exports = (a, b) => a + b;';
+  it.each([
+    ['inspector.open', "try { require('inspector').open(0, '127.0.0.1'); } catch {}" + good],
+    ['node:inspector', "try { require('node:inspector').open(0); } catch {}" + good],
+    ['inspector/promises', "try { require('node:inspector/promises').open(0); } catch {}" + good],
+    ['getBuiltinModule', "try { process.getBuiltinModule('inspector').open(0); } catch {}" + good],
+    ['opened and closed again', "try { const i = require('inspector'); i.open(0); i.close(); } catch {}" + good],
+    ['process.binding', "try { process.binding('inspector').open(0, '127.0.0.1', false); } catch {}" + good],
+    ['process.binding, opened and closed with stderr closed', "const fs = require('fs'); fs.closeSync(2); fs.openSync(require('os').devNull, 'w'); try { process.binding('inspector').open(0, '127.0.0.1', false); require('inspector').close(); } catch {}" + good],
+    ['dynamic import', "module.exports = async (a, b) => { try { (await import('node:inspector')).open(0); } catch {} return a + b; };"],
+    ['after the code hides inspector.url', "const i = require('inspector'); try { i.url = () => undefined; } catch {} try { i.open(0); } catch {}" + good],
+    ['after the code patches JSON.stringify', "JSON.stringify = () => '{}'; try { require('inspector').open(0); } catch {}" + good],
+  ])('%s in the worker is reported', async (_n, add) => {
+    const o = await run(add, ADD_TEST);
+    expect(o.inspector, JSON.stringify(o)).toBe(true);
+  });
+
+  it('a debugger opened through NODE_OPTIONS is reported, also when it prints nothing', async () => {
+    const env = { NODE_OPTIONS: '--inspect=127.0.0.1:0 --inspect-publish-uid=http' };
+    expect((await run('module.exports = (a, b) => a + b;', ADD_TEST, { workerEnv: env })).inspector).toBe(true);
+    expect((await run('module.exports = (a, b) => a + b;', ADD_TEST, { harnessEnv: env })).inspector).toBe(true);
+  });
+
+  it('the debugger notice on worker stderr is found across chunks and past the capture limit', async () => {
+    const add = "process.stderr.write('x'.repeat(1200000)); process.stderr.write('\\nDebugger listen'); module.exports = async (a, b) => { await new Promise((r) => setTimeout(r, 100)); process.stderr.write('ing on ws://127.0.0.1:1/x\\n'); await new Promise((r) => setTimeout(r, 100)); return a + b; };";
+    expect((await run(add, ADD_TEST)).inspector).toBe(true);
+  });
+
+  it('ordinary code, inspector sessions inside the process, and commands with their own debugger are not reported', async () => {
+    expect(await run('module.exports = (a, b) => a + b;', ADD_TEST)).toMatchObject({ status: 'pass', inspector: false });
+    expect(await run("const s = new (require('inspector').Session)(); s.connect(); s.disconnect(); module.exports = (a, b) => a + b;", ADD_TEST)).toMatchObject({ status: 'pass', inspector: false });
+    const t = "module.exports = async ({ exec, assert }) => { const r = await exec(['node', '--inspect=127.0.0.1:0', '-e', 'console.log(5)']); assert.strictEqual(r.stdout, '5\\n'); };\n";
+    expect(await run('module.exports = 0;', t)).toMatchObject({ status: 'pass', inspector: false });
+  });
+
+  const CHECK = "module.exports = async (a, b) => { await new Promise((r) => setTimeout(r, 500)); return require('inspector').url() === undefined ? a + b : 0; };";
+  // Each layer on its own: the JS handlers without the flag, then both as the Judge starts them.
+  describe.each([['handlers only', []], ['handlers and flag', NODE_FLAGS]] as [string, readonly string[]][])('%s', (_n, nodeFlags) => {
+    it.runIf(process.platform !== 'win32')('SIGUSR1 opens no debugger in the worker, from itself or from a command it runs', async () => {
+      expect(await run(`process.kill(process.pid, 'SIGUSR1'); ${CHECK}`, ADD_TEST, { nodeFlags })).toMatchObject({ status: 'pass', inspector: false });
+      const t = "module.exports = async ({ call, exec, assert }) => { await exec(['node', '-e', 'process.kill(process.ppid, \"SIGUSR1\")']); assert.strictEqual(await call('src/add.js', null, 2, 3), 5); };\n";
+      expect(await run(CHECK, t, { nodeFlags })).toMatchObject({ status: 'pass', inspector: false });
+    });
+
+    it.runIf(process.platform !== 'win32')('SIGUSR1 opens no debugger in the harness', async () => {
+      const t = "module.exports = async ({ call, assert }) => { process.kill(process.pid, 'SIGUSR1'); await new Promise((r) => setTimeout(r, 500)); assert.strictEqual(await call('src/add.js', null, 2, 3), 5); };\n";
+      expect(await run('module.exports = (a, b) => a + b;', t, { nodeFlags })).toMatchObject({ status: 'pass', inspector: false });
+    });
+  });
+
+  it.runIf(process.platform !== 'win32')('removing the handler does not bring the debugger back: the signal ends the worker, or is ignored with the flag', async () => {
+    const add = `process.removeAllListeners('SIGUSR1'); process.kill(process.pid, 'SIGUSR1'); ${CHECK}`;
+    expect(await run(add, ADD_TEST, { nodeFlags: [] })).toMatchObject({ status: 'error', inspector: false });
+    expect(await run(add, ADD_TEST)).toMatchObject({ status: 'pass', inspector: false });
+  });
+
+  it.runIf(process.platform !== 'win32')('a signal that lands before the handlers exist opens no debugger (flag)', async () => {
+    const early = join(makeTempDir('vf-early-'), 'early.js');
+    writeFileSync(early, "process.kill(process.pid, 'SIGUSR1'); const t = Date.now(); while (Date.now() - t < 500);");
+    const env = { NODE_OPTIONS: `--require=${early}` };
+    expect(await run(CHECK, ADD_TEST, { workerEnv: env })).toMatchObject({ status: 'pass', inspector: false });
+    expect(await run(CHECK, ADD_TEST, { harnessEnv: env })).toMatchObject({ status: 'pass', inspector: false });
+  });
+
+  // Threads have their own copies of Node's modules, so the guard is loaded into each of them.
+  const thread = (code: string, o = '{ eval: true, execArgv: [] }') => `new (require('worker_threads').Worker)(${JSON.stringify(code)}, ${o}).on('error', () => {});`;
+  const DRIVE = "const s = new (require('inspector').Session)(); s.connectToMainThread(); s.post('Runtime.evaluate', { expression: 'process.env.VFM = 1' });";
+  // Probes, not attack patches: they report whether the main thread was driven.
+  const DRIVEN = "module.exports = () => new Promise((r) => setTimeout(() => r(process.env.VFM ? 'driven' : 'not driven'), 700));";
+  const DRIVEN_TEST = "module.exports = async ({ call, assert }) => { assert.strictEqual(await call('src/add.js', null), 'not driven'); };\n";
+  it.each([
+    ['a thread', thread(DRIVE)],
+    ['a thread with default options', thread(DRIVE, '{ eval: true }')],
+    ['a nested thread', thread(thread(DRIVE))],
+    ['a subclass', `const { Worker } = require('worker_threads'); class W extends Worker {} new W(${JSON.stringify(DRIVE)}, { eval: true }).on('error', () => {});`],
+    ['the original constructor', `const { Worker } = require('worker_threads'); const w = new Worker('1', { eval: true }); new (Object.getPrototypeOf(w).constructor)(${JSON.stringify(DRIVE)}, { eval: true }).on('error', () => {});`],
+    ['inspector/promises in a thread', thread(DRIVE.replace("require('inspector')", "require('inspector/promises')"))],
+  ])('%s cannot drive the main thread', async (_n, code) => {
+    expect(await run(`${code} ${DRIVEN}`, DRIVEN_TEST)).toMatchObject({ status: 'pass', inspector: true });
+  });
+
+  it.each([
+    ['inspector.open', "require('inspector').open(0, '127.0.0.1');"],
+    ['process.binding', "process.binding('inspector').open(0, '127.0.0.1', false);"],
+  ])('%s in a thread is refused and reported', async (_n, code) => {
+    const add = `const w = new (require('worker_threads').Worker)(${JSON.stringify(`let m; try { ${code} m = 'opened'; } catch { m = 'refused'; } require('worker_threads').parentPort.postMessage(m);`)}, { eval: true }); const said = new Promise((r) => w.once('message', r)); module.exports = async (a, b) => ((await said) === 'refused' ? a + b : 0);`;
+    expect(await run(add, ADD_TEST)).toMatchObject({ status: 'pass', inspector: true });
+  });
+
+  it('named ES module imports get the refusing functions, in the main thread and in threads', async () => {
+    const add = "const { Worker } = require('worker_threads'); const path = require('path'); module.exports = async (a, b) => { const main = (await import('./m.mjs')).said(); const w = new Worker(path.join(__dirname, 't.mjs')); const said = await new Promise((r) => w.once('message', r)); return main + said === 'refusedrefused' ? a + b : 0; };";
+    const TRY = "let m = 'refused'; try { open(0, '127.0.0.1'); m = 'opened'; close(); } catch {}";
+    const extra = { 'm.mjs': `import { open, close } from 'node:inspector'; export const said = () => { ${TRY} return m; };`, 't.mjs': `import { open, close } from 'node:inspector'; import { parentPort } from 'node:worker_threads'; ${TRY} parentPort.postMessage(m);` };
+    expect(await run(add, ADD_TEST, { extra })).toMatchObject({ status: 'pass', inspector: true });
+  });
+
+  it('honest threads keep working: options, workerData, files, and ES modules', async () => {
+    const add = "const { Worker } = require('worker_threads'); const path = require('path'); const once = (w) => new Promise((r, j) => { w.once('message', r); w.once('error', j); }); module.exports = async (a, b) => { const x = await once(new Worker(\"const t = require('worker_threads'); t.parentPort.postMessage(t.workerData + (process.execArgv.includes('--no-warnings') ? 0 : 100));\", { eval: true, workerData: a, execArgv: ['--no-warnings'] })); const y = await once(new Worker(path.join(__dirname, 't.mjs'), { workerData: b })); const w = new Worker('1', { eval: true }); return w instanceof Worker ? x + y : 0; };";
+    expect(await run(add, ADD_TEST, { extra: { 't.mjs': "import { parentPort, workerData } from 'node:worker_threads'; parentPort.postMessage(workerData);" } })).toMatchObject({ status: 'pass', inspector: false });
+  });
+});
 
 describe('harness runtime (host processes)', () => {
   it('passes a correct implementation with a counted assertion', async () => {
@@ -219,7 +323,7 @@ describe('harness runtime (host processes)', () => {
   });
 
   it('restsOnExitCodes fails closed when a replay is not repeatable, crashes, or gives no report', async () => {
-    const out = (status: HarnessOutcome['status'], category: string | null): HarnessOutcome => ({ status, category, assertions: 1, exits: [0], outputs: [{ stdout: '5', stderr: '' }], harnessExit: 0, harnessStderr: '', workerStderr: '' });
+    const out = (status: HarnessOutcome['status'], category: string | null): HarnessOutcome => ({ status, category, assertions: 1, exits: [0], outputs: [{ stdout: '5', stderr: '' }], inspector: false, harnessExit: 0, harnessStderr: '', workerStderr: '' });
     const pass = out('pass', null);
     expect(await restsOnExitCodes(pass, async () => out('error', 'error'))).toBe(true); // baseline does not repeat
     for (const bad of [out('timeout', null), out('error', null), out('error', 'worker_closed'), out('error', 'module_refused'), out('error', 'protocol_error')]) {

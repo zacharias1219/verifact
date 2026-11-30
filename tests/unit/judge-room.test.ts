@@ -192,11 +192,11 @@ describe('runJudge', () => {
       expect(JSON.stringify(c)).not.toContain('assert.strictEqual');
       expect(JSON.stringify(c)).not.toContain(JUDGE_PATHS.harness);
     }
-    expect(f.calls.filter((c) => c.op === 'spawn').map((c) => [c.user, c.cmd![1]])).toEqual([
-      [`${RUNNER_USER.uid}:${RUNNER_USER.gid}`, `${JUDGE_PATHS.runtime}/worker.js`],
-      [`${HARNESS_USER.uid}:${HARNESS_USER.gid}`, `${JUDGE_PATHS.runtime}/harness.js`],
-      [`${RUNNER_USER.uid}:${RUNNER_USER.gid}`, `${JUDGE_PATHS.runtime}/worker.js`],
-      [`${HARNESS_USER.uid}:${HARNESS_USER.gid}`, `${JUDGE_PATHS.runtime}/harness.js`],
+    expect(f.calls.filter((c) => c.op === 'spawn').map((c) => [c.user, ...c.cmd!.slice(0, 3)])).toEqual([
+      [`${RUNNER_USER.uid}:${RUNNER_USER.gid}`, 'node', '--disable-sigusr1', `${JUDGE_PATHS.runtime}/worker.js`],
+      [`${HARNESS_USER.uid}:${HARNESS_USER.gid}`, 'node', '--disable-sigusr1', `${JUDGE_PATHS.runtime}/harness.js`],
+      [`${RUNNER_USER.uid}:${RUNNER_USER.gid}`, 'node', '--disable-sigusr1', `${JUDGE_PATHS.runtime}/worker.js`],
+      [`${HARNESS_USER.uid}:${HARNESS_USER.gid}`, 'node', '--disable-sigusr1', `${JUDGE_PATHS.runtime}/harness.js`],
     ]);
     expect(f.calls.at(-1)!.op).toBe('destroy');
   });
@@ -275,6 +275,14 @@ describe('runJudge', () => {
     expect(out.verdict).toBe('could_not_check');
     expect(out.reason).toMatch(/exit code/i);
     expect((await judge(fx, fakeJudge(), patch('module.exports = (a, b) => a * b;'), { suite })).verdict).toBe('fail');
+  });
+
+  it('Defect V: a pass with a debugger opened in the worker is could_not_check, a failure stays fail', async () => {
+    const open = "try { require('inspector').open(0, '127.0.0.1'); } catch {} ";
+    const out = await judge(fixture(), fakeJudge(), patch(open + 'module.exports = (a, b) => a + b;'));
+    expect(out.verdict, out.reason).toBe('could_not_check');
+    expect(out.reason).toMatch(/debugger/i);
+    expect((await judge(fixture(), fakeJudge(), patch(open + 'module.exports = (a, b) => a * b;'))).verdict).toBe('fail');
   });
 
   it('ignores forged visible-check stdout such as "VERDICT: PASS"', async () => {
