@@ -4,11 +4,11 @@ import { dirname, join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import { commitApprovedHiddenTests, loadApprovedSuite } from '../../src/examiner/examiner-room.js';
-import type { HiddenTestDraft } from '../../src/examiner/examiner-room.js';
+import type { ApprovedSuite, HiddenTestDraft } from '../../src/examiner/examiner-room.js';
 import { childLike } from '../../src/judge/harness-runtime.js';
-import { HARNESS_USER, JUDGE_GUARD_SOURCE, JUDGE_PATHS, RUNNER_USER, runJudge } from '../../src/judge/judge-room.js';
+import { COMMAND_USER, HARNESS_USER, JUDGE_GUARD_SOURCE, JUDGE_PATHS, RUNNER_USER, commandOutcome, runJudge } from '../../src/judge/judge-room.js';
 import type { JudgeDriver, VisibleCheck } from '../../src/judge/judge-room.js';
-import type { RoomCreateOptions, RoomHandle, RoomRunOptions } from '../../src/rooms/types.js';
+import type { RoomCreateOptions, RoomExecResult, RoomHandle, RoomRunOptions } from '../../src/rooms/types.js';
 import { initHostStore, resolveHostStore } from '../../src/store/host-store.js';
 import { runCommand } from '../../src/util/exec.js';
 import { packTar, parseTar, unpackTar } from '../../src/util/tar.js';
@@ -95,13 +95,15 @@ interface Call {
   op: string;
   user?: string;
   cmd?: string[];
+  opts?: RoomRunOptions;
 }
+const COMMAND = '10003:10001';
 
 /**
  * Fake judge driver: unpacks streamed tars under a host root, runs the real guard for root steps, and
  * runs the real harness and worker for hidden tests (spawnExec) against the mapped workspace.
  */
-function fakeJudge(visibleExit: (cmd: string[]) => { code: number | null; timedOut?: boolean; stdout?: string } = () => ({ code: 0 }), opts: { failRecord?: boolean } = {}) {
+function fakeJudge(visibleExit: (cmd: string[]) => { code: number | null; timedOut?: boolean; stdout?: string } = () => ({ code: 0 }), opts: { failRecord?: boolean; command?: (cmd: string[], marker: string) => Promise<RoomExecResult> } = {}) {
   const root = makeTempDir('vf-fakejudge-');
   const calls: Call[] = [];
   const tars: Buffer[] = [];
@@ -128,7 +130,7 @@ function fakeJudge(visibleExit: (cmd: string[]) => { code: number | null; timedO
       cpSync(host, map(dest), { recursive: true });
     },
     async run(_h, cmd: string[], o: RoomRunOptions) {
-      calls.push({ op: 'run', cmd, ...(o.user ? { user: o.user } : {}) });
+      calls.push({ op: 'run', cmd, opts: o, ...(o.user ? { user: o.user } : {}) });
       if (o.user === '0:0') {
         if (opts.failRecord && cmd[2] === 'record') return { exitCode: 1, stdout: '', stderr: 'boom', timedOut: false };
         const r = spawnSync(process.execPath, [map(cmd[1]!), ...cmd.slice(2)], { encoding: 'utf8', env: { ...process.env, VF_JUDGE_BASE: map(JUDGE_PATHS.judge) } });
@@ -136,6 +138,12 @@ function fakeJudge(visibleExit: (cmd: string[]) => { code: number | null; timedO
       }
       if (cmd.join(' ').includes('find /workspace')) for (const d of ['workspace', 'tmp']) if (existsSync(map(d))) for (const n of readdirSync(map(d))) rmSync(join(map(d), n), { recursive: true, force: true });
       if (cmd.join(' ').includes('kill -9 -1')) return { exitCode: 0, stdout: '', stderr: '', timedOut: false };
+      if (o.user === COMMAND) {
+        const [marker, ...argv] = cmd.slice(4); // sh -c <script> vf <marker> <command...>
+        if (opts.command) return opts.command(argv, marker!);
+        const r = spawnSync(argv[0] === 'node' ? process.execPath : argv[0]!, argv.slice(1), { cwd: map('/workspace'), encoding: 'utf8', input: o.input ?? '', timeout: o.timeoutMs });
+        return { exitCode: r.status, stdout: r.stdout, stderr: `${marker}\n${r.stderr}`, timedOut: false };
+      }
       const e = visibleExit(cmd);
       return { exitCode: e.code, stdout: e.stdout ?? '', stderr: '', timedOut: e.timedOut ?? false };
     },
@@ -232,7 +240,7 @@ describe('runJudge', () => {
       if (s === 'test') expect(seq[i + 1]).toBe(`kill:${RUNNER_USER.uid}:${RUNNER_USER.gid}`);
       if (s.startsWith('guard:record')) expect(seq[i - 1]).toMatch(/^kill:/);
     });
-    expect(seq.filter((s) => s === `kill:${HARNESS_USER.uid}:${HARNESS_USER.gid}`)).toHaveLength(2);
+    for (const u of [HARNESS_USER, RUNNER_USER, COMMAND_USER]) expect(seq.filter((s) => s === `kill:${u.uid}:${u.gid}`).length).toBeGreaterThanOrEqual(2);
     expect(seq.at(-1)).toBe('guard:finalize');
   });
 
@@ -245,7 +253,7 @@ describe('runJudge', () => {
       .map((c) => (c.op === 'copyInTar' ? 'tar' : c.user === '0:0' ? c.cmd![2]! : c.op === 'spawn' ? 'spawn' : c.cmd!.join(' ').includes('find /workspace') ? 'wipe' : 'other'));
     const spawns = seq.flatMap((s, i) => (s === 'spawn' && seq[i - 1] !== 'spawn' ? [i] : []));
     expect(spawns).toHaveLength(2);
-    for (const i of spawns) expect(seq.slice(i - 4, i)).toEqual(['wipe', 'tar', 'verify-workspace', 'tar']);
+    for (const i of spawns) expect(seq.slice(i - 5, i)).toEqual(['wipe', 'wipe', 'tar', 'verify-workspace', 'tar']);
   });
 
   it.each([
@@ -359,5 +367,125 @@ describe('runJudge', () => {
     await judge(fx, f, FIX, { deps: [{ ecosystem: 'node', key, archive, sha256: sha }] });
     expect(existsSync(join(f.root, 'node_modules', 'is-number', 'index.js'))).toBe(true);
     expect(existsSync(join(f.root, 'workspace', 'node_modules'))).toBe(false);
+  });
+});
+
+// ------------------------------------------------------------------ out-of-process split (PR #5 slice 2)
+describe('commands run by the host under their own uid', () => {
+  /** `unscreened`: build the suite directly, as if approved before a draft rule existed. */
+  const withTest = (line: string, unscreened = false) => {
+    const fx = fixture({ checks: false });
+    if (unscreened) {
+      const t = { id: 'h1', requirementLabel: 'r', filename: 'h1.test.js', sha256: '0'.repeat(64) };
+      const suite: ApprovedSuite = { schema: 'verifact.hidden-suite/v2', taskId: 't-c', decision: 'approve', expectedCount: 1, tests: [t], suiteDigest: '0'.repeat(64) };
+      return { ...fx, suite: { suite, files: new Map([['h1.test.js', Buffer.from(`module.exports = async ({ call, exec, assert }) => { ${line} };
+`)]]) } };
+    }
+    const r = commitApprovedHiddenTests({ store: fx.store, taskId: 't-c', drafts: [hidden('h1', `module.exports = async ({ call, exec, assert }) => { ${line} };\n`)], decision: { action: 'approve' } });
+    if (r.status !== 'committed') throw new Error('fixture');
+    return { ...fx, suite: loadApprovedSuite(fx.store, 't-c') };
+  };
+  const OUT = "const r = await exec(['node', '-e', 'process.stdin.on(\"data\", (d) => console.log(String(d) + 5))'], { input: 'x', timeoutMs: 7000 }); assert.strictEqual(r.stdout, 'x5\\n');";
+  const ONE_CALL = "assert.strictEqual(await call('src/add.js', null, 1, 2), 3);";
+
+  it('uses a third uid that shares only the workspace group, with the same cwd, temp dir, stdin, and limits as before', async () => {
+    expect(COMMAND_USER).toMatchObject({ uid: 10003, gid: RUNNER_USER.gid });
+    const f = fakeJudge();
+    const out = await judge(withTest(OUT), f, FIX);
+    expect(out.verdict, `${out.reason} ${JSON.stringify(out.logs)}`).toBe('pass');
+    const c = f.calls.find((x) => x.user === COMMAND && x.cmd!.includes('-e'))!;
+    expect(c.opts).toMatchObject({ workdir: '/workspace', tmpdir: '/tmp', input: 'x', keepOnTimeout: true, maxOutputBytes: 16 * 1024 * 1024 });
+    expect(c.opts!.timeoutMs).toBeLessThanOrEqual(7000);
+    expect(c.cmd![2]).toContain('umask 002');
+    expect(c.cmd![2]).toContain('exec');
+  });
+
+  it('a command is cut off at the deadline of the whole run', async () => {
+    const f = fakeJudge();
+    await judge(withTest(OUT.replace('7000', '600000')), f, FIX, { totalTimeoutMs: 60_000 });
+    const c = f.calls.find((x) => x.user === COMMAND && x.cmd!.includes('-e'))!;
+    expect(c.opts!.timeoutMs).toBeLessThanOrEqual(60_000);
+  });
+
+  it('a wrong patch still fails when its command output is wrong', async () => {
+    expect((await judge(withTest(OUT.replace('x5', 'x6')), fakeJudge(), FIX)).verdict).toBe('fail');
+  });
+
+  const M = 'a'.repeat(32);
+  const done = (exitCode: number | null, stderr = `${M}\nerr`, timedOut = false) => commandOutcome({ exitCode, stdout: 'out', stderr, timedOut }, M);
+  it('an ordinary exit keeps its code and output, without the start marker', () => {
+    for (const code of [0, 1, 2, 3, 13, 64, 124, 128, 193, 255]) expect(done(code)).toEqual({ code, stdout: 'out', stderr: 'err' });
+  });
+  it.each([
+    ['could not start (125 to 127)', [125, 126, 127]],
+    ['died from a signal (128 + n)', [129, 130, 134, 137, 139, 143, 192]],
+  ])('Defect O: %s is a fault, never an exit code', (_n, codes) => {
+    for (const code of codes) expect(done(code)).toHaveProperty('failed');
+  });
+  it('Defect O: no start marker (a daemon error is also exit 1), a timeout, or a killed client is a fault', () => {
+    expect(done(1, 'Error response from daemon: container is not running')).toHaveProperty('failed');
+    expect(done(0, `x${M}\n`)).toHaveProperty('failed');
+    expect(done(0, '')).toHaveProperty('failed');
+    expect(done(null)).toHaveProperty('failed');
+    expect(done(0, `${M}\n`, true)).toHaveProperty('failed');
+  });
+
+  it.each([
+    ['signal death', 137, false],
+    ['failed start', 127, false],
+    ['timeout', null, true],
+  ])('Defect O: %s cannot satisfy a test that expects a failing command', async (_n, exitCode, timedOut) => {
+    const f = fakeJudge(undefined, { command: async (_c, marker) => ({ exitCode, stdout: '', stderr: `${marker}\n`, timedOut }) });
+    const out = await judge(withTest("const r = await exec(['node', 'x.js']); assert.notStrictEqual(r.code, 0); assert.strictEqual(r.stdout, '');", true), f, FIX);
+    expect(out.verdict, out.reason).toBe('fail');
+    expect(out.results).toMatchObject([{ id: 'h1', exitCode: 2 }]);
+  });
+
+  it('a command that outlives its test is killed and has ended before anything else runs', async () => {
+    const log: string[] = [];
+    let end: () => void = () => undefined;
+    const f = fakeJudge(undefined, {
+      command: (_c, marker) =>
+        new Promise((r) => {
+          log.push('started');
+          end = () => {
+            log.push('ended');
+            r({ exitCode: 137, stdout: '', stderr: `${marker}\n`, timedOut: false });
+          };
+        }),
+    });
+    const real = f.driver.run.bind(f.driver);
+    f.driver.run = async (h, cmd, o) => {
+      if (o.user === COMMAND && cmd.join(' ').includes('kill -9 -1') && log.includes('started')) setTimeout(() => end(), 50);
+      if (cmd[2] === 'record' || cmd[2] === 'verify-workspace') log.push(cmd[2]);
+      return real(h, cmd, o);
+    };
+    await judge(withTest(`exec(['node', 'server.js']).catch(() => {}); await new Promise((r) => setTimeout(r, 300)); ${ONE_CALL}`), f, FIX);
+    const i = log.indexOf('started');
+    expect(log.slice(i, i + 2)).toEqual(['started', 'ended']);
+  });
+
+  it('a command that cannot be ended makes the run could_not_check', async () => {
+    const f = fakeJudge(undefined, { command: () => new Promise(() => undefined) });
+    const out = await judge(withTest(`exec(['node', 'server.js']).catch(() => {}); await new Promise((r) => setTimeout(r, 300)); ${ONE_CALL}`), f, FIX, { commandGraceMs: 500, testTimeoutMs: 2000 });
+    expect(out.verdict, out.reason).toBe('could_not_check');
+  });
+
+  it('submitted files are group-writable, and nothing outside the workspace and /tmp is', async () => {
+    const f = fakeJudge();
+    await judge(fixture(), f, FIX);
+    const entries = f.tars.flatMap((t) => parseTar(t));
+    const ws = entries.filter((e) => e.path.startsWith('workspace/'));
+    expect(ws.length).toBeGreaterThan(0);
+    for (const e of ws) expect(e).toMatchObject({ mode: e.type === 'dir' ? 0o775 : 0o664, uid: RUNNER_USER.uid, gid: RUNNER_USER.gid });
+    for (const e of entries.filter((x) => !/^(workspace|tmp)(\/|$)/.test(x.path))) expect(e.mode & 0o022, e.path).toBe(0);
+  });
+
+  it('wipes as both untrusted uids, and the guard covers every room uid', async () => {
+    const f = fakeJudge();
+    await judge(fixture(), f, FIX);
+    const wipes = f.calls.filter((c) => c.op === 'run' && c.cmd!.join(' ').includes('find /workspace'));
+    expect(wipes.slice(0, 2).map((c) => c.user)).toEqual([COMMAND, `${RUNNER_USER.uid}:${RUNNER_USER.gid}`]);
+    for (const uid of [RUNNER_USER.uid, COMMAND_USER.uid, HARNESS_USER.uid]) expect(JUDGE_GUARD_SOURCE).toContain(String(uid));
   });
 });
