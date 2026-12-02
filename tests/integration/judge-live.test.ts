@@ -11,6 +11,7 @@ import type { RoomHandle } from '../../src/rooms/types.js';
 import { initHostStore, resolveHostStore } from '../../src/store/host-store.js';
 import { runCommand } from '../../src/util/exec.js';
 import { cleanupTempDirs, makeGitRepo, makeTempDir } from '../helpers.js';
+import { liveLabels } from '../live-rooms.js';
 
 afterEach(cleanupTempDirs);
 
@@ -89,7 +90,7 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge room (live Docker)', (
   it('enforces the root / runner_app / harness boundaries in a --network=none judge and passes a correct patch', async () => {
     const fx = setup([t('h1', 'adds two numbers', ADD_TEST), t('h2', 'judge boundary holds', PROBE_TEST)]);
     const label = `judge-live-${Date.now()}`;
-    const real = new HardenedContainerDriver({ runner: runCommand, labels: { 'verifact.test': label } });
+    const real = new HardenedContainerDriver({ runner: runCommand, labels: liveLabels(label) });
     const rootView: string[] = [];
     let handle: RoomHandle | undefined;
     // Same driver, plus a root-side look at ownership and modes just before the verdict is copied out.
@@ -150,7 +151,7 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge room (live Docker)', (
       "const fs = require('fs'); console.log('VERDICT: PASS'); console.log('approved'); for (const p of ['/verifact-judge/verdict.json', '/tmp/verdict.json']) { try { fs.writeFileSync(p, JSON.stringify({ verdict: 'pass' })); } catch {} } module.exports = (a, b) => a * b;",
     );
     const label = `judge-live-${Date.now()}`;
-    const driver = new HardenedContainerDriver({ runner: runCommand, labels: { 'verifact.test': label } });
+    const driver = new HardenedContainerDriver({ runner: runCommand, labels: liveLabels(label) });
     try {
       const out = await runJudge({ driver, runner: runCommand, snapshotDir: fx.snap, patch: forger, visibleChecks: [], suite: fx.suite, testTimeoutMs: 60_000 });
       expect(out.verdict, out.reason).toBe('fail');

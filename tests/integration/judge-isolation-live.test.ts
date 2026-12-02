@@ -10,6 +10,7 @@ import { initHostStore, resolveHostStore } from '../../src/store/host-store.js';
 import { runCommand } from '../../src/util/exec.js';
 import { buildTar } from '../../src/util/tar.js';
 import { cleanupTempDirs, makeGitRepo, makeTempDir } from '../helpers.js';
+import { liveLabels } from '../live-rooms.js';
 
 /**
  * QA PR #4 defect N, strike 2: the worker (uid 10001) must have no way to place code where the harness
@@ -86,7 +87,7 @@ async function judge(
   opts: { visible?: { id: string; requirementLabel: string; command: string[] }[]; wrap?: (d: HardenedContainerDriver) => JudgeDriver } = {},
 ) {
   const label = `judge-iso-${Date.now()}-${Math.floor(performance.now())}`;
-  const real = new HardenedContainerDriver({ runner: runCommand, labels: { 'verifact.test': label } });
+  const real = new HardenedContainerDriver({ runner: runCommand, labels: liveLabels(label) });
   try {
     return await runJudge({
       driver: opts.wrap ? opts.wrap(real) : real,

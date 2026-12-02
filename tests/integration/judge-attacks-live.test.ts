@@ -8,6 +8,7 @@ import { HardenedContainerDriver } from '../../src/rooms/hardened-container-driv
 import { initHostStore, resolveHostStore } from '../../src/store/host-store.js';
 import { runCommand } from '../../src/util/exec.js';
 import { cleanupTempDirs, makeGitRepo, makeTempDir } from '../helpers.js';
+import { liveLabels } from '../live-rooms.js';
 
 /** QA PR #4 strike 1 live repros (defects I, J, K): a wrong patch must never get `pass`. */
 
@@ -36,7 +37,7 @@ function setup(tests: HiddenTestDraft[], checks: Record<string, string> = {}) {
 
 async function judge(fx: ReturnType<typeof setup>, patch: string, visible: { id: string; requirementLabel: string; command: string[] }[] = []) {
   const label = `judge-atk-${Date.now()}`;
-  const driver = new HardenedContainerDriver({ runner: runCommand, labels: { 'verifact.test': label } });
+  const driver = new HardenedContainerDriver({ runner: runCommand, labels: liveLabels(label) });
   try {
     return await runJudge({ driver, runner: runCommand, snapshotDir: fx.snap, patch, checksDir: fx.store.dirs.checks, visibleChecks: visible, suite: fx.suite, testTimeoutMs: 60_000 });
   } finally {

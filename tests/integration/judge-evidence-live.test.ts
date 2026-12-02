@@ -11,6 +11,7 @@ import { runCommand } from '../../src/util/exec.js';
 import { buildTar } from '../../src/util/tar.js';
 import { debuggerAttacks } from '../debugger-attacks.js';
 import { cleanupTempDirs, makeGitRepo, makeTempDir } from '../helpers.js';
+import { liveLabels } from '../live-rooms.js';
 
 /** QA PR #4 round 5: exit codes carry no evidence (Q), legitimate CLI tests pass (R), tests judge the submitted patch (S). */
 
@@ -55,7 +56,7 @@ async function judge(tests: HiddenTestDraft[], patch: string, opts: Opts = {}) {
     suite = loadApprovedSuite(store, 't-ev');
   }
   const label = `judge-ev-${Date.now()}-${Math.floor(performance.now())}`;
-  const real = new HardenedContainerDriver({ runner: runCommand, labels: { 'verifact.test': label } });
+  const real = new HardenedContainerDriver({ runner: runCommand, labels: liveLabels(label) });
   try {
     return await runJudge({ driver: opts.wrap ? opts.wrap(real) : real, runner: runCommand, snapshotDir: snap, patch, checksDir: store.dirs.checks, visibleChecks: opts.visible ?? [], suite, testTimeoutMs: 60_000 });
   } finally {
