@@ -1,16 +1,17 @@
 # Rolling Handoff - verifact
 - Last Merged PR: PR #7 (threat model) at `31389ba`, after PR #5 slice 1 (defect V, inspector route only, QA PASS on `fbeb7cc`) at `34b8778`
-- Current Branch / Active PR: `feat/pr5-out-of-process-split` (PR #5 slice 2), PR #8 open for independent QA, not merged; V, Q, R, S, T, U, W at strike 1
+- Current Branch / Active PR: `feat/pr5-out-of-process-split` (PR #5 slice 2), PR #8 open for QA recheck, not merged; V, Q, R, S, T, U, W at strike 1
 
-## Slice 2 state (Builder, 2026-12-03)
-- Tested revision `09f249a` (code `55dc297`); later commits are docs only. Windows 11, host Node 25.9.0, Docker Desktop 29.9.3, rooms `node:22-alpine`
-- lint 0; typecheck 0; build OK; `npm test` 1425 passed, 167 skipped; CI at `7103bb6`: macOS and Windows, Node 22 and 24, all passed
-- `VF_LIVE_DOCKER=1 npx vitest run`: 1572 passed, 18 skipped, 2 FAILED, 498 s; 0 leftover containers. `judge-split-live` 24/24 (on base src: 5 red, 19 green)
-- RED, files unchanged, for QA and Chief: `T marker by file mode`, `T a signal to the worker` (now `fail`, expected `could_not_check`)
-- Cost, 20 CLI tests, one run each: 1 command 81.6 s (base 73.8 s); 3 commands 224.8 s, 210.1 s on the uncommitted draft (base 167.9 s). Limit 300 s; 250 s rescale trigger not reached
-- Green but no longer reaching the code host, and the changed V unit runner: list in `TASKS.md`, PR #5 slice 2
-- Not done: independent escape cases (QA); a guards-removed live run of the V cases on the split; cost on a loaded machine
-- Next action: QA judges the PR head; Chief rules on the 2 red cases; Builder resets its chat after the verdict
+## Slice 2 state (Builder, 2026-12-03, after QA review of `1adf381`: `could_not_check`, no new product defect)
+- Tested revision `f799c11` (`src` unchanged from `1adf381`); later commits change this file only. Windows 11, host Node 25.9.0, Docker Desktop 29.9.3, rooms `node:22-alpine`
+- lint 0; typecheck 0; build OK; `npm test` 1425 passed, 169 skipped; `VF_LIVE_DOCKER=1 npx vitest run`: 1576 passed, 0 failed, 18 skipped, 442 s; 0 leftover containers
+- New live tests in `judge-split-live`, red on `31389ba` source: a command is refused the code host (signal, fds, request and reply pipes, env, cwd; same-run control); `mkdtemp` private both ways
+- `T marker by file mode` and `T a signal to the worker` now expect `fail` (red on `31389ba`). Five `V parent id 0` cases and their control relabeled: they never reach the code host
+- V guards stay required: they close the loopback debugger route, the split does not (QA measured with guards removed). Limits are in `SPEC.md` section 8
+- Unproven (Chief ruling): code host memory and survival into the next attempt, both already refused or cleaned on `31389ba`. Approved: forged reply from inside the code host
+- Cost, 20 CLI tests, one run each (`09f249a`, same `src` for the split): 1 command 81.6 s, 3 commands 224.8 s; QA on `1adf381`: 77 s and 200 s. Limit 300 s, rescale trigger 250 s
+- Not done: cost on a loaded machine; live runs on host Node 22 or off Windows
+- Next action: CI on the pushed head, then QA rechecks it; Chief merges; Builder resets its chat after the verdict
 
 ## Delivered in PR #4
 - Examiner (AC-4): pre-copy-gated snapshot + task only; mock and Claude Code adapters; `screenDrafts` rejects single bad drafts with a reason (never the whole set, except duplicate ids or filenames); reviewer `warnings` and `rejected`; a suite with no positive assertion is refused; approval commits everything approved or nothing; write-once tamper-checked suite v2. Hidden tests are harness modules `module.exports = async ({ call, get, exec, assert }) => {...}`.
