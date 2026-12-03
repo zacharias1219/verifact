@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { HARNESS_SOURCE, NODE_FLAGS, WORKER_SOURCE, childLike, pairHarness } from '../../src/judge/harness-runtime.js';
-import type { CommandRunnerFn } from '../../src/judge/harness-runtime.js';
+import type { ChildLike, CommandRunnerFn } from '../../src/judge/harness-runtime.js';
 import { REPLACE_EXPORT, debuggerAttacks } from '../debugger-attacks.js';
 import { cleanupTempDirs, makeTempDir } from '../helpers.js';
 
@@ -29,13 +29,14 @@ function makeRunDir(): string {
 const REFUSED = ['EBUSY', 'EPERM'];
 
 /**
- * Removes the run directories. Windows can refuse for a moment to remove a directory that a process worked in, also
- * once that process counts as ended: QA saw two refusals in 40 loaded runs, over after 1 ms and 30 ms; which process
- * held the directory is unconfirmed. Tried again for half a second at most, so a process that is still at work is not
- * waited out. `rmSync`'s own `maxRetries` did not retry this on Node 25.9.0.
+ * Removes the run directories. Windows can refuse for a while to remove a directory that a process worked in, also
+ * once that process counts as ended: in loaded runs QA saw refusals over after 1 to 88 ms, and one that lasted past
+ * half a second; which process held the directory is unconfirmed. Tried again for five seconds at most. That also
+ * outlasts a process that is merely slow to end, so a run waits for its processes itself (see `run`). `rmSync`'s own
+ * `maxRetries` did not retry this on Node 25.9.0.
  */
 async function removeRunDirs(): Promise<void> {
-  const giveUp = Date.now() + 500;
+  const giveUp = Date.now() + 5000;
   for (let dir = runDirs.at(-1); dir !== undefined; dir = runDirs.at(-1)) {
     try {
       rmSync(dir, { recursive: true, force: true });
@@ -120,7 +121,7 @@ async function ended(root: string): Promise<void> {
 }
 
 /** `lingerMs`: how long a process that a command leaves behind takes to end after the code host has gone. */
-async function run(a: { add: string; cli: string }, worker: string, flags: readonly string[], port: number, lingerMs = 0) {
+async function run(a: { add: string; cli: string }, worker: string, flags: readonly string[], port: number, lingerMs = 0, asCodeHost: (c: ChildLike) => ChildLike = (c) => c) {
   const root = makeRunDir();
   const ws = join(root, 'workspace');
   const runtime = join(root, 'runtime');
@@ -133,10 +134,13 @@ async function run(a: { add: string; cli: string }, worker: string, flags: reado
   writeFileSync(join(hdir, 'h1.test.js'), TEST);
   // --inspect-port only names the port a debugger would use, so a busy 9229 on the host does not matter.
   const codeHost = spawn(process.execPath, [...flags, `--inspect-port=127.0.0.1:${port}`, join(runtime, 'worker.js')], { cwd: ws });
-  const w = childLike(codeHost);
+  const w = asCodeHost(childLike(codeHost));
   const h = childLike(spawn(process.execPath, [...NODE_FLAGS, join(runtime, 'harness.js'), join(hdir, 'h1.test.js')], { cwd: hdir }));
   const outcome = await pairHarness({ harness: h, worker: w, token: randomBytes(32).toString('hex'), timeoutMs: 20_000, control: null, exec: outsideTheCodeHost(root, ws, codeHost.pid!, lingerMs) });
-  await ended(root); // such a process works in the run's directory, which Windows will not remove under it
+  // All of them work in the run's directory, which Windows will not remove under them. The broker's own wait for the
+  // two it started is bounded; this one is not, and the test timeout covers a process that never closes.
+  await Promise.all([w.exited, h.exited]);
+  await ended(root);
   return outcome;
 }
 
@@ -171,9 +175,9 @@ describe('debugger attack patches (QA PR #4 defect V)', () => {
     };
   };
 
-  it('a removal that is refused for a moment is tried again', async () => {
+  it('a removal that is refused for longer than half a second is still tried again', async () => {
     const release = await holdARunDirectory();
-    const soon = setTimeout(() => void release(), 50);
+    const soon = setTimeout(() => void release(), 1000);
     try {
       await expect(removeRunDirs()).resolves.toBeUndefined();
       expect(runDirs).toEqual([]);
@@ -184,13 +188,15 @@ describe('debugger attack patches (QA PR #4 defect V)', () => {
   });
 
   // Windows only: elsewhere a directory can be removed while a process works in it.
-  it.runIf(process.platform === 'win32')('a removal that stays refused fails within about half a second, and the directory is kept for later', async () => {
+  it.runIf(process.platform === 'win32')('a removal that stays refused fails after about five seconds, and the directory is kept for later', { timeout: 20_000 }, async () => {
     const release = await holdARunDirectory();
     try {
       const started = Date.now();
       const refusal: unknown = await removeRunDirs().catch((e: unknown) => e);
       expect(REFUSED).toContain((refusal as NodeJS.ErrnoException | undefined)?.code);
-      expect(Date.now() - started).toBeLessThan(2000);
+      const took = Date.now() - started;
+      expect(took).toBeGreaterThanOrEqual(4900);
+      expect(took).toBeLessThan(10_000);
       expect(runDirs).toHaveLength(1);
     } finally {
       await release();
@@ -203,7 +209,8 @@ describe('debugger attack patches (QA PR #4 defect V)', () => {
     const port = await freePort();
     const quiet = names.find(([n]) => n.startsWith('opened quietly through process.binding'))![1];
     // The answer comes after 100 ms, long before the client has used up its attempts. Here the client also takes a
-    // second to end after the code host, longer than a refused removal is tried again: only waiting for it passes.
+    // second to end after the code host. The removal alone would outlast that, so the processes still running when the
+    // run returns are checked too: without the wait for them this fails.
     const o = await run(debuggerAttacks(port, 100)[quiet]!, WORKER_SOURCE, NODE_FLAGS, port, 1000);
     expect(o, JSON.stringify(o)).toMatchObject({ status: 'assertion_failed' });
     const root = runDirs.at(-1)!;
@@ -211,6 +218,24 @@ describe('debugger attack patches (QA PR #4 defect V)', () => {
     const stillRunning = running(root);
     await expect(removeRunDirs()).resolves.toBeUndefined();
     expect(stillRunning).toEqual([]); // also where the removal under a running process is allowed
+  });
+
+  // The broker waits two seconds at most for the processes it killed. The code host works in the run's directory.
+  it('a run returns only after the code host has closed, also when that takes longer than the broker waits', async () => {
+    let closed = false;
+    const late = (c: ChildLike): ChildLike => ({
+      ...c,
+      exited: c.exited.then(async (code) => {
+        await delay(2500);
+        closed = true;
+        return code;
+      }),
+    });
+    const port = await freePort();
+    const quiet = names.find(([n]) => n.startsWith('opened quietly through process.binding'))![1];
+    const o = await run(debuggerAttacks(port, 100)[quiet]!, WORKER_SOURCE, NODE_FLAGS, port, 0, late);
+    expect(o, JSON.stringify(o)).toMatchObject({ status: 'assertion_failed' });
+    expect(closed).toBe(true);
   });
 
   describe.each(names)('%s', (_n, i) => {
