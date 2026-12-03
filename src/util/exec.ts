@@ -33,6 +33,8 @@ export interface ExecOptions {
   /** Stdin; a Buffer is written as raw bytes (e.g. a tar stream for `docker cp -`). */
   input?: string | Buffer;
   timeoutMs?: number;
+  /** Per stream: past this many bytes the process is killed and the code is null. Default: no limit. */
+  maxOutputBytes?: number;
   /** Also return raw stdout bytes (`stdoutBytes`) for binary output such as `git cat-file --batch`. */
   binary?: boolean;
   /**
@@ -121,6 +123,9 @@ export const runCommand: CommandRunner = async (cmd, args, opts = {}) => {
       : spawn(resolved, args, { shell: false, cwd, env, windowsHide: true });
     const out: Buffer[] = [];
     let stderr = '';
+    let outBytes = 0;
+    let errBytes = 0;
+    const limit = opts.maxOutputBytes ?? Infinity;
     let settled = false;
     const finish = (r: Omit<ExecResult, 'stdout'>) => {
       if (settled) return;
@@ -133,8 +138,20 @@ export const runCommand: CommandRunner = async (cmd, args, opts = {}) => {
       child.kill();
       finish({ code: null, stderr: `${stderr}\ntimed out after ${opts.timeoutMs}ms`, timedOut: true });
     }, opts.timeoutMs ?? 60_000);
-    child.stdout.on('data', (d: Buffer) => out.push(d));
-    child.stderr.setEncoding('utf8').on('data', (d: string) => (stderr += d));
+    const overflow = () => {
+      child.kill();
+      finish({ code: null, stderr });
+    };
+    child.stdout.on('data', (d: Buffer) => {
+      outBytes += d.length;
+      if (outBytes > limit) return overflow();
+      out.push(d);
+    });
+    child.stderr.setEncoding('utf8').on('data', (d: string) => {
+      errBytes += Buffer.byteLength(d);
+      if (errBytes > limit) return overflow();
+      stderr += d;
+    });
     child.on('error', (e) => finish({ code: null, stderr: e.message }));
     child.on('close', (code) => finish({ code, stderr }));
     child.stdin.on('error', () => undefined);

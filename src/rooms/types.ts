@@ -39,6 +39,8 @@ export interface RoomRunOptions {
   input?: string;
   /** Private temp dir for this process (`TMPDIR`): an absolute room path, set only by VeriFact itself. */
   tmpdir?: string;
+  /** Per stream: past this many bytes the run is cut off with a null exit code. */
+  maxOutputBytes?: number;
   /**
    * Keep the room on a run timeout (default: destroy it). Only for callers such as the Judge that
    * clean up the timed-out process themselves and must keep running further checks.

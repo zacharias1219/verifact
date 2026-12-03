@@ -647,6 +647,8 @@ describe('out-of-process split (PR #5 slice 2)', () => {
     ['an inherited property name as id', () => JSON.stringify({ id: 'constructor', ok: true })],
     ['a second reply to the same id', (id: string) => [1, 2].map((value) => JSON.stringify({ id, ok: true, value })).join('\n')],
     ['a line over the limit', () => 'x'.repeat(40 * 1024 * 1024)],
+    // Code under test can write these bytes itself; the host must not throw on them.
+    ['a fault that cannot be turned into text', (id: string) => `{"id":"${id}","ok":false,"fault":{"toString":0,"valueOf":0}}`],
   ] as [string, (id: string) => string][])('code host output: %s ends the run as protocol_error, even if the harness then reports a pass', async (_n, line) => {
     const t = start();
     t.ask(CALL);
