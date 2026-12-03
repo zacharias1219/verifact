@@ -10,7 +10,7 @@ import { buildTar } from '../../src/util/tar.js';
 import { cleanupTempDirs, makeTempDir } from '../helpers.js';
 
 /**
- * PR #5 slice 2, ordinary behaviour in real rooms: what commands may keep doing, and what cleanup must guarantee.
+ * PR #5 slice 2 in real rooms: what commands may keep doing, what they are refused, and what cleanup must guarantee.
  * The adversarial escapes are written by Red Team and are not in this file.
  */
 
@@ -36,6 +36,12 @@ async function judge(tests: T[], files: Record<string, string> = {}, wrap: (d: H
   }
 }
 const why = (o: Awaited<ReturnType<typeof runJudge>>) => `${o.reason} ${JSON.stringify(o.results)} ${JSON.stringify(o.logs)}`;
+/** What the hidden test printed after `tag` in its first attempt, parsed. */
+const printed = (o: Awaited<ReturnType<typeof runJudge>>, tag: string): unknown => {
+  const line = o.logs.flatMap((l) => l.stderr.split('\n')).find((l) => l.startsWith(`${tag} `));
+  expect(line, why(o)).toBeDefined();
+  return JSON.parse(line!.slice(tag.length + 1));
+};
 const ADD5 = "assert.strictEqual(await call('src/add.js', null, 2, 3), 5);";
 
 /** The real driver with one method replaced. */
@@ -58,6 +64,59 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('out-of-process split, ordina
       { 'src/who.js': "module.exports = () => process.getuid() + ':' + process.getgid();" },
     );
     expect(o.verdict, why(o)).toBe('pass');
+  }, 600_000);
+
+  // Allowed on 31389ba, where the code host starts the command itself. Permission questions only (signal 0, open and
+  // close, list, read a link): nothing is sent or written to a process.
+  // The code host reads its requests from fd 0 and writes its replies to fd 1. Its memory is not asked about: the
+  // kernel refuses that on 31389ba too, so it would say nothing about the split.
+  const ACCESS = `const fs = require('fs'), cp = require('child_process');
+const ask = (f) => { try { f(); return 'allowed'; } catch (e) { return e.code; } };
+const open = (p, mode) => ask(() => fs.closeSync(fs.openSync(p, mode | fs.constants.O_NONBLOCK)));
+const access = (pid) => ({
+  signal: ask(() => process.kill(pid, 0)),
+  fdList: ask(() => fs.readdirSync('/proc/' + pid + '/fd')),
+  requestRead: open('/proc/' + pid + '/fd/0', fs.constants.O_RDONLY),
+  requestWrite: open('/proc/' + pid + '/fd/0', fs.constants.O_WRONLY),
+  replyRead: open('/proc/' + pid + '/fd/1', fs.constants.O_RDONLY),
+  replyWrite: open('/proc/' + pid + '/fd/1', fs.constants.O_WRONLY),
+  env: ask(() => fs.readFileSync('/proc/' + pid + '/environ')),
+  cwdLink: ask(() => fs.readlinkSync('/proc/' + pid + '/cwd')),
+  cwdList: ask(() => fs.readdirSync('/proc/' + pid + '/cwd')),
+});
+const argv = (pid) => { try { return fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\\0'); } catch { return []; } };
+const codeHosts = fs.readdirSync('/proc').filter((n) => /^\\d+$/.test(n) && argv(n).includes('/verifact-runtime/worker.js')).map(Number);
+const sibling = cp.spawn('sleep', ['30'], { stdio: 'ignore' }); // fd 0 and 1 on /dev/null
+const report = { own: access(sibling.pid), codeHosts: codeHosts.map(access), parent: process.ppid };
+sibling.kill('SIGKILL');
+console.log(JSON.stringify(report));`;
+  const every = (answer: string, signal = answer) => ({ signal, fdList: answer, requestRead: answer, requestWrite: answer, replyRead: answer, replyWrite: answer, env: answer, cwdLink: answer, cwdList: answer });
+  it('a command is refused the code host: signal, descriptors, request and reply pipes, environment and working directory', async () => {
+    const o = await judge(
+      [['h1', "await call('src/add.js', null, 0, 0);", "const r = await exec(['node', 'src/access.js']);", "process.stderr.write('VF-ACCESS ' + r.stdout);", 'assert.match(r.stdout, /codeHosts/);']],
+      { 'src/access.js': ACCESS },
+    );
+    const report = printed(o, 'VF-ACCESS') as { own: unknown; codeHosts: unknown[]; parent: number };
+    // Control: the same questions about another process of the command's own uid are all answered yes.
+    expect(report.own).toEqual(every('allowed'));
+    // Exactly one code host was found, and every question about it is refused.
+    expect(report.codeHosts).toEqual([every('EACCES', 'EPERM')]);
+    expect(report.parent).toBe(0);
+  }, 600_000);
+
+  it('a directory made with mkdtemp is private to its maker: a call and a command are refused each other\'s', async () => {
+    const mk = "const fs = require('fs'), os = require('os'), path = require('path'); const make = () => { const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 't-')), 'f'); fs.writeFileSync(f, 'made'); return f; }; exports.make = make; exports.read = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch (e) { return e.code; } }; if (require.main === module) console.log(make());";
+    const o = await judge(
+      [['h1',
+        "const mine = await call('src/mk.js', 'make');",
+        "const a = await exec(['sh', '-c', 'cat \"$1\" 2>&1; true', 'x', mine]);",
+        "const b = await exec(['node', 'src/mk.js']);",
+        "const got = await call('src/mk.js', 'read', b.stdout.trim());",
+        "process.stderr.write('VF-TMP ' + JSON.stringify([a.stdout, got]) + '\\n');",
+        'assert.ok(a.stdout && got);']],
+      { 'src/mk.js': mk },
+    );
+    expect(printed(o, 'VF-TMP')).toEqual([expect.stringMatching(/Permission denied/), 'EACCES']);
   }, 600_000);
 
   it('a command can rewrite a submitted file and write into a submitted directory', async () => {
