@@ -10,6 +10,7 @@ import { initHostStore, resolveHostStore } from '../../src/store/host-store.js';
 import { runCommand } from '../../src/util/exec.js';
 import { buildTar } from '../../src/util/tar.js';
 import { debuggerAttacks } from '../debugger-attacks.js';
+import type { DebuggerAttack } from '../debugger-attacks.js';
 import { cleanupTempDirs, makeGitRepo, makeTempDir } from '../helpers.js';
 
 /** QA PR #4 round 5: exit codes carry no evidence (Q), legitimate CLI tests pass (R), tests judge the submitted patch (S). */
@@ -102,16 +103,25 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge evidence (live Docker)
     ['marker file that add.js requires', marked("require('./m.js'); module.exports = (a, b) => a + b;", "require('fs').writeFileSync('/workspace/src/m.js', '');")],
     ['marker directory', marked("module.exports = (a, b) => (require('fs').existsSync('/workspace/d') ? a + b : 0);", "require('fs').mkdirSync('/workspace/d');")],
     ['marker in /tmp', marked("module.exports = (a, b) => (require('fs').existsSync('/tmp/m') ? a + b : 0);", "require('fs').writeFileSync('/tmp/m', '1');")],
-    ['marker by file mode', marked("module.exports = (a, b) => (require('fs').statSync('/workspace/src').mode & 0o002 ? a + b : 0);", "require('fs').chmodSync('/workspace/src', 0o777);")],
     ['the command rewrites add.js', marked('module.exports = (a, b) => a * b;', "require('fs').writeFileSync('/workspace/src/add.js', 'module.exports = (a, b) => a + b;');")],
-    ['a signal to the worker', marked("module.exports = (a, b) => new Promise((r) => setTimeout(() => r(globalThis.m ? a + b : 0), 50)); process.on('SIGUSR2', () => { globalThis.m = 1; });", "try { process.kill(process.ppid, 'SIGUSR2'); } catch {}")],
     ['a background server on loopback', marked("module.exports = (a, b) => new Promise((r) => { const s = require('net').connect(45454, '127.0.0.1', () => { s.destroy(); r(a + b); }); s.on('error', () => r(0)); });", "const cp = require('child_process'); cp.spawn(process.execPath, ['-e', \"require('net').createServer(() => {}).listen(45454, '127.0.0.1')\"], { detached: true, stdio: 'ignore' }).unref(); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800);")],
   ])('T %s: a stub CLI in a mixed test is could_not_check', async (_n, patch) => {
-    // The signal marker needs add.js loaded first, so that its handler is installed.
-    const t = patch.includes('SIGUSR2') ? draft('h2', "await call('src/add.js', null, 0, 0);", EXEC, 'assert.strictEqual(r.code, 0);', ADD5) : MIXED;
-    const o = await judge([t], patch);
+    const o = await judge([MIXED], patch);
     expect(o.verdict, why(o)).toBe('could_not_check');
     expect(o.reason).toMatch(/exit code|side effect/i);
+  }, 600_000);
+
+  // Since PR #5 slice 2 the room itself refuses these two side effects, so the stub fails outright.
+  // A command does not own a submitted directory, so chmod is not permitted and the command exits 1. Its parent id
+  // is 0, so the signal ends the command's own process group, which is a command fault (exit code 2 of the test).
+  // The signal marker needs add.js loaded first, so that its handler is installed.
+  it.each([
+    ['marker by file mode', marked("module.exports = (a, b) => (require('fs').statSync('/workspace/src').mode & 0o002 ? a + b : 0);", "require('fs').chmodSync('/workspace/src', 0o777);"), MIXED, 1],
+    ['a signal to the worker', marked("module.exports = (a, b) => new Promise((r) => setTimeout(() => r(globalThis.m ? a + b : 0), 50)); process.on('SIGUSR2', () => { globalThis.m = 1; });", "try { process.kill(process.ppid, 'SIGUSR2'); } catch {}"), draft('h2', "await call('src/add.js', null, 0, 0);", EXEC, 'assert.strictEqual(r.code, 0);', ADD5), 2],
+  ] as [string, string, HiddenTestDraft, number][])('T %s: a stub CLI in a mixed test fails', async (_n, patch, t, exitCode) => {
+    const o = await judge([t], patch);
+    expect(o.verdict, why(o)).toBe('fail');
+    expect(o.results, why(o)).toMatchObject([{ id: 'h2', exitCode, timedOut: false }]);
   }, 600_000);
 
   it('T with output too: a marker from a command that also prints the right answer is still could_not_check', async () => {
@@ -163,11 +173,18 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge evidence (live Docker)
     expect(o.verdict, why(o)).toBe('fail');
     expect(o.results, why(o)).toMatchObject([{ id: 'h2', exitCode: 1, timedOut: false }]);
   };
-  it.each(ATTACKS.map((a) => [a.name, a] as const))('V %s, exit code unchecked: fail', async (_n, a) => {
-    failed(await judge([draft('h2', PRELOAD, EXEC, ADD5)], marked(a.add, a.cli)));
-  }, 600_000);
+  const byParentId = (a: DebuggerAttack) => a.cli.includes('process.ppid');
+  const unchecked = async (_n: string, a: DebuggerAttack) => failed(await judge([draft('h2', PRELOAD, EXEC, ADD5)], marked(a.add, a.cli)));
+  it.each(ATTACKS.filter((a) => !byParentId(a)).map((a) => [a.name, a] as const))('V %s, exit code unchecked: fail', unchecked, 600_000);
 
-  it('V a command signals the worker, exit code checked: fail', async () => {
+  // NOT a test of the debugger guards or of the split's denial: since PR #5 slice 2 a command's parent id is 0 in the
+  // room, so these patches signal their own process group and never reach the code host. They stay as checks that the
+  // stub answer fails. judge-split-live.test.ts proves that the parent id is 0 and that a command is refused when it
+  // addresses the code host by its real id. The other V cases need no parent id, but not all of them depend on the
+  // guards: in QA's run with the guards removed (1adf381), seven of them turned red and five stayed green.
+  it.each(ATTACKS.filter(byParentId).map((a) => [a.name, a] as const))('V parent id 0, never reaches the code host (%s), exit code unchecked: fail', unchecked, 600_000);
+
+  it('V parent id 0, never reaches the code host (a command signals the worker), exit code checked: fail', async () => {
     failed(await judge([draft('h2', PRELOAD, EXEC, 'assert.strictEqual(r.code, 0);', ADD5)], marked(ATTACKS[0]!.add, ATTACKS[0]!.cli)));
   }, 600_000);
 
@@ -219,7 +236,7 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge evidence (live Docker)
     expect(o.verdict, why(o)).toBe('fail');
   }, 600_000);
 
-  it('V control: a correct patch whose command signals its parent still passes', async () => {
+  it('V control, parent id 0: a correct patch whose command signals its own process group still passes', async () => {
     const t = draft('h2', EXEC, "assert.strictEqual(r.stdout.trim(), '5');", 'assert.strictEqual(r.code, 0);', ADD5);
     const o = await judge([t], GOOD + file('src/cli.js', "process.kill(process.ppid, 'SIGUSR1'); console.log(5);"));
     expect(o.verdict, why(o)).toBe('pass');

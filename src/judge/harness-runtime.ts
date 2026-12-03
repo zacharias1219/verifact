@@ -8,7 +8,9 @@ import type { Readable, Writable } from 'node:stream';
  * Two processes under two uids, joined only by pipes the host brokers:
  * - harness (uid 10002): loads the hidden test file, owns the assertions, and reports the result on its own
  *   stderr, bound to a per-test token it reads as the first stdin line.
- * - worker (runner_app, uid 10001): loads code under test and answers call/get/exec requests.
+ * - worker, the code host (runner_app, uid 10001): loads code under test and answers call/get requests.
+ * The host broker (`pairHarness`) ends the harness protocol. It gives the code host its own random ids, so harness ids
+ * never reach code under test, and it has commands run outside the code host, under a third uid (PR #5 slice 2).
  * The worker never sees the test source, its path, or the token, and cannot write the harness's stderr.
  * Its exit code means nothing: a pass needs the token-bound report with at least one assertion and no failure.
  * Only an exception thrown by the called function reaches the test as a rejection. Any other worker failure
@@ -38,7 +40,7 @@ const unpack = (s) => _parse(s, dec);
 export const NODE_FLAGS: readonly string[] = ['--disable-sigusr1'];
 
 export const WORKER_SOURCE = String.raw`'use strict';
-// QA PR #4 defect V: SIGUSR1 (also from a command this worker runs) opens Node's debugger unless it is handled.
+// QA PR #4 defect V: SIGUSR1 opens Node's debugger unless it is handled.
 process.on('SIGUSR1', () => {});
 const inspector = require('inspector'), inspectorUrl = inspector.url, threads = require('worker_threads');
 let inspected = false;
@@ -71,7 +73,8 @@ if (!threads.isMainThread) return;
 const out = process.stdout.write.bind(process.stdout);
 // Code under test may print freely; only this worker's replies use the real stdout.
 process.stdout.write = (c, ...r) => process.stderr.write(c, ...r);
-const path = require('path'), { spawnSync } = require('child_process');
+const path = require('path');
+process.umask(0o002); // commands run under another uid and share files through the group
 ${CODEC}
 const load = (p) => require(path.isAbsolute(p) ? p : path.resolve(process.cwd(), p));
 const line = (m) => { if (inspecting()) m.inspector = true; return pack(m); };
@@ -91,12 +94,6 @@ async function handle(m) {
     out(text);
   };
   if (m.op === 'ping') return send(null);
-  if (m.op === 'exec') {
-    const r = spawnSync(m.cmd[0], m.cmd.slice(1), { cwd: process.cwd(), input: m.input || '', encoding: 'utf8', timeout: m.timeoutMs || 60000, maxBuffer: 16 * 1024 * 1024 });
-    // Could not start, timed out, overflowed, or was killed: a crash is not an expected exit.
-    if (r.error || r.signal || r.status === null) return fault('exec_failed', r.error || new Error('killed by ' + r.signal));
-    return send({ code: r.status, signal: r.signal, stdout: r.stdout || '', stderr: r.stderr || '' });
-  }
   if (m.op !== 'call' && m.op !== 'get') return fault('bad_request', new Error('unknown op'));
   let mod, target, value;
   try { mod = load(m.module); } catch (e) { return fault('load_failed', e); }
@@ -331,16 +328,141 @@ export interface ExecControl extends ExecOutput {
   with?: ExecControl[];
 }
 
+/** A command the host runs outside the code host. */
+export interface CommandRequest {
+  cmd: string[];
+  input: string;
+  timeoutMs: number;
+}
+/** `failed`: it did not start, crashed, timed out, or printed too much. Never an exit code (defect O). */
+export type CommandOutcome = { code: number; stdout: string; stderr: string } | { failed: string };
+export type CommandRunnerFn = (r: CommandRequest) => Promise<CommandOutcome>;
+
+/** Longest protocol line from either room process. */
+const MAX_LINE = 32 * 1024 * 1024;
+
 /** Larger than any report: recorded outputs are limited to 256 KB of JSON. */
 const MAX_CAPTURE = 1024 * 1024;
 const DEBUGGER_NOTICE = 'Debugger listening on ws';
 
+type Json = Record<string, unknown>;
+
 /**
- * Wire one harness and one worker: token first, then harness stdout -> worker stdin and worker stdout ->
- * harness stdin. The result comes only from a single `VF-HARNESS-RESULT <token> {...}` line on the
+ * Complete lines of a stream, each of bounded length. A longer one, or one that cannot be handled (its content is
+ * untrusted), is bad input and ends the reading.
+ */
+function eachLine(stream: Readable, onLine: (line: string) => void, onBad: () => void): void {
+  let parts: string[] = [];
+  let length = 0;
+  let over = false;
+  const stop = () => {
+    over = true;
+    parts = [];
+    onBad();
+  };
+  stream.setEncoding('utf8').on('data', (d: string) => {
+    if (over) return;
+    let from = 0;
+    for (let i = d.indexOf('\n'); ; i = d.indexOf('\n', from)) {
+      const piece = d.slice(from, i < 0 ? undefined : i);
+      length += piece.length;
+      if (length > MAX_LINE) {
+        return stop();
+      }
+      parts.push(piece);
+      if (i < 0) return;
+      const line = parts.join('');
+      parts = [];
+      length = 0;
+      from = i + 1;
+      try {
+        onLine(line);
+      } catch {
+        return stop();
+      }
+    }
+  });
+}
+
+function asObject(line: string): Json | null {
+  try {
+    const m: unknown = JSON.parse(line);
+    return m !== null && typeof m === 'object' && !Array.isArray(m) ? (m as Json) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Ends the harness protocol on the host, which handles data only. call/get/ping go to the code host under the broker's
+ * own ids; commands go to `exec`, one at a time and in request order, as when the worker ran them. Anything off
+ * protocol (a line that is too long or not a JSON object, an unknown or repeated id) calls `onFault`.
+ */
+function broker(o: { harness: ChildLike; worker: ChildLike; exec: CommandRunnerFn | undefined; onFault: () => void }): { close: () => void } {
+  let open = true;
+  const used = new Set<string>(); // harness ids
+  const pending = new Map<string, string>(); // broker id -> harness id
+  const fault = () => {
+    if (!open) return;
+    open = false;
+    o.onFault();
+  };
+  const answer = (m: Json) => {
+    if (open) o.harness.stdin.write(`${JSON.stringify(m)}\n`);
+  };
+  const command = async (id: string, m: Json) => {
+    const { cmd, input, timeoutMs } = m;
+    let r: CommandOutcome = { failed: 'not a valid command' };
+    const valid =
+      Array.isArray(cmd) && cmd.length > 0 && cmd.every((a) => typeof a === 'string' && !a.includes('\0')) && !(cmd[0] as string).startsWith('-') &&
+      typeof input === 'string' && typeof timeoutMs === 'number' && timeoutMs > 0;
+    if (valid && o.exec) r = await o.exec({ cmd: cmd as string[], input, timeoutMs }).catch((e: unknown) => ({ failed: String((e as Error)?.message ?? e) }));
+    if ('failed' in r) answer({ id, ok: false, fault: 'exec_failed', error: { name: 'Error', message: r.failed.slice(0, 2000) } });
+    else answer({ id, ok: true, value: { code: r.code, signal: null, stdout: r.stdout, stderr: r.stderr } });
+  };
+  const request = async (m: Json) => {
+    if (!open) return;
+    if (m.op === 'exec') return command(m.id as string, m);
+    const id = randomBytes(16).toString('hex');
+    pending.set(id, m.id as string);
+    const { op, module, export: name, args } = m;
+    o.worker.stdin.write(`${JSON.stringify(op === 'ping' ? { id, op } : op === 'get' ? { id, op, module, export: name } : { id, op, module, export: name, args })}\n`);
+  };
+  let queue = Promise.resolve();
+  eachLine(
+    o.harness.stdout,
+    (line) => {
+      const m = asObject(line);
+      if (!m || typeof m.id !== 'string' || !/^[0-9a-f]{32}$/.test(m.id) || used.has(m.id) || !['call', 'get', 'ping', 'exec'].includes(m.op as string)) return fault();
+      used.add(m.id);
+      queue = queue.then(() => request(m));
+    },
+    fault,
+  );
+  eachLine(
+    o.worker.stdout,
+    (line) => {
+      const m = asObject(line);
+      const id = m && typeof m.id === 'string' ? pending.get(m.id) : undefined;
+      if (!m || id === undefined) return fault();
+      pending.delete(m.id as string); // at most one reply per id
+      const inspector = m.inspector === true ? { inspector: true } : {};
+      if (m.ok === true) answer({ id, ok: true, value: m.value, ...inspector });
+      else if (m.fault !== undefined) answer({ id, ok: false, fault: String(m.fault).slice(0, 64), error: m.error, ...inspector });
+      else answer({ id, ok: false, error: m.error, ...inspector });
+    },
+    fault,
+  );
+  // The harness reads the end of its stdin as "the worker is gone".
+  o.worker.stdout.on('end', () => void (open && o.harness.stdin.end()));
+  return { close: () => void (open = false) };
+}
+
+/**
+ * Wire one harness and one worker through the broker: token first, then requests and replies. The result comes only from a single `VF-HARNESS-RESULT <token> {...}` line on the
  * harness's own stderr, plus harness exit code 0.
  */
-export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; token: string; timeoutMs: number; control?: ExecControl | null }): Promise<HarnessOutcome> {
+export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; token: string; timeoutMs: number; control?: ExecControl | null; exec?: CommandRunnerFn }): Promise<HarnessOutcome> {
   if (!/^[0-9a-f]{64}$/.test(o.token)) throw new Error('harness token must be 64 hex characters');
   let harnessStderr = '';
   let workerStderr = '';
@@ -357,9 +479,16 @@ export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; to
     if (workerStderr.length < MAX_CAPTURE) workerStderr += d;
   });
   o.harness.stdin.write(`${o.token}${o.control ? JSON.stringify(o.control) : ''}\n`);
-  // Keep the worker's stdin open when the harness ends, so a worker that exits first did so on its own.
-  o.harness.stdout.pipe(o.worker.stdin, { end: false });
-  o.worker.stdout.pipe(o.harness.stdin);
+  // The worker's stdin stays open when the harness ends, so a worker that exits first did so on its own.
+  let offProtocol = false;
+  let protocolFault: () => void = () => undefined;
+  const faulted = new Promise<boolean>((resolve) => {
+    protocolFault = () => {
+      offProtocol = true;
+      resolve(false);
+    };
+  });
+  const link = broker({ harness: o.harness, worker: o.worker, exec: o.exec, onFault: () => protocolFault() });
   let harnessDone = false;
   let workerGone = false;
   void o.worker.exited.then(() => {
@@ -375,12 +504,14 @@ export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; to
     new Promise<boolean>((resolve) => {
       timer = setTimeout(() => resolve(true), o.timeoutMs);
     }),
+    faulted,
   ]);
   clearTimeout(timer);
+  link.close();
   o.worker.stdin.end();
   o.worker.kill();
-  if (timedOut) o.harness.kill();
-  const harnessExit = timedOut ? null : await o.harness.exited;
+  if (timedOut || offProtocol) o.harness.kill();
+  const harnessExit = timedOut || offProtocol ? null : await o.harness.exited;
   // Bounded wait for both killed processes, so none outlives the result (or keeps holding its cwd).
   let grace: NodeJS.Timeout | undefined;
   await Promise.race([
@@ -392,6 +523,7 @@ export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; to
   clearTimeout(grace);
 
   const base = { category: null as string | null, exits: [] as number[], outputs: [] as (ExecOutput | null)[], inspector, harnessExit, harnessStderr: harnessStderr.slice(-4000), workerStderr: workerStderr.slice(-4000) };
+  if (offProtocol) return { status: 'error', assertions: 0, ...base, category: 'protocol_error' };
   if (timedOut) return { status: 'timeout', assertions: 0, ...base };
   const lines = harnessStderr.split(/\r?\n/).filter((l) => l.startsWith(`VF-HARNESS-RESULT ${o.token} `));
   if (lines.length !== 1) return { status: 'error', assertions: 0, ...base };

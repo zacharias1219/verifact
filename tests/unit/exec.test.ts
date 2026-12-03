@@ -118,3 +118,20 @@ describe('runCommand trusted execution (Defect A)', () => {
     }
   });
 });
+
+describe('runCommand output limit (PR #5 slice 2)', () => {
+  const say = (n: number, stream: string) => runCommand('node', ['-e', `process.${stream}.write('x'.repeat(${n}))`], { maxOutputBytes: 1000 });
+  it.each(['stdout', 'stderr'] as const)('%s over the limit kills the process and is not an exit code', async (stream) => {
+    expect((await say(1000, stream)).code).toBe(0);
+    const r = await say(1_000_000, stream);
+    expect(r.code).toBeNull();
+    expect(r.timedOut).toBeUndefined();
+    expect(r[stream].length).toBeLessThanOrEqual(1000);
+  });
+
+  it('an endless printer is stopped at once', async () => {
+    const r = await runCommand('node', ['-e', "setInterval(() => process.stdout.write('x'.repeat(65536)), 0)"], { maxOutputBytes: 100_000, timeoutMs: 30_000 });
+    expect(r.code).toBeNull();
+    expect(r.timedOut).toBeUndefined();
+  });
+});

@@ -1,11 +1,11 @@
 import { randomBytes } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import { HARNESS_SOURCE, NODE_FLAGS, WORKER_SOURCE, childLike, pairHarness, restsOnExitCodes } from '../../src/judge/harness-runtime.js';
-import type { ChildLike, ExecControl, HarnessOutcome } from '../../src/judge/harness-runtime.js';
+import type { ChildLike, CommandRunnerFn, ExecControl, HarnessOutcome } from '../../src/judge/harness-runtime.js';
 import { cleanupTempDirs, makeTempDir } from '../helpers.js';
 
 /**
@@ -31,8 +31,14 @@ function run(add: string, test: string, opts: { timeoutMs?: number; extra?: Reco
   writeFileSync(testFile, test);
   const worker = childLike(spawn(process.execPath, [...flags, join(runtime, 'worker.js')], { cwd: ws, env: { ...process.env, ...opts.workerEnv } }));
   const harness = childLike(spawn(process.execPath, [...flags, join(runtime, 'harness.js'), testFile], { cwd: hdir, env: { ...process.env, ...opts.harnessEnv } }));
-  return pairHarness({ harness, worker, token: randomBytes(32).toString('hex'), timeoutMs: opts.timeoutMs ?? 20_000, control: opts.control ?? null });
+  return pairHarness({ harness, worker, token: randomBytes(32).toString('hex'), timeoutMs: opts.timeoutMs ?? 20_000, control: opts.control ?? null, exec: hostExec(ws) });
 }
+
+/** Runs a command the way the Judge does: outside the worker. Here as a host process. */
+const hostExec = (cwd: string): CommandRunnerFn => async ({ cmd, input, timeoutMs }) => {
+  const r = spawnSync(cmd[0] === 'node' ? process.execPath : cmd[0]!, cmd.slice(1), { cwd, input, encoding: 'utf8', timeout: timeoutMs });
+  return r.error || r.status === null ? { failed: 'did not finish' } : { code: r.status, stdout: r.stdout, stderr: r.stderr };
+};
 
 const ADD_TEST = "module.exports = async ({ call, assert }) => { assert.strictEqual(await call('src/add.js', null, 2, 3), 5); };\n";
 
@@ -75,10 +81,8 @@ describe('debugger activation (QA PR #4 defect V)', () => {
   const CHECK = "module.exports = async (a, b) => { await new Promise((r) => setTimeout(r, 500)); return require('inspector').url() === undefined ? a + b : 0; };";
   // Each layer on its own: the JS handlers without the flag, then both as the Judge starts them.
   describe.each([['handlers only', []], ['handlers and flag', NODE_FLAGS]] as [string, readonly string[]][])('%s', (_n, nodeFlags) => {
-    it.runIf(process.platform !== 'win32')('SIGUSR1 opens no debugger in the worker, from itself or from a command it runs', async () => {
+    it.runIf(process.platform !== 'win32')('SIGUSR1 opens no debugger in the worker', async () => {
       expect(await run(`process.kill(process.pid, 'SIGUSR1'); ${CHECK}`, ADD_TEST, { nodeFlags })).toMatchObject({ status: 'pass', inspector: false });
-      const t = "module.exports = async ({ call, exec, assert }) => { await exec(['node', '-e', 'process.kill(process.ppid, \"SIGUSR1\")']); assert.strictEqual(await call('src/add.js', null, 2, 3), 5); };\n";
-      expect(await run(CHECK, t, { nodeFlags })).toMatchObject({ status: 'pass', inspector: false });
     });
 
     it.runIf(process.platform !== 'win32')('SIGUSR1 opens no debugger in the harness', async () => {
@@ -508,5 +512,197 @@ describe('harness runtime (host processes)', () => {
       '};',
     ].join('\n');
     expect(await run('module.exports = 0;', test, { extra: { 'lib.js': lib } })).toMatchObject({ status: 'pass', assertions: 6 });
+  });
+});
+
+describe('out-of-process split (PR #5 slice 2)', () => {
+  /** A child whose pipes the test holds: `said` is what the host wrote to it. */
+  const fake = () => {
+    let settle: (c: number | null) => void = () => undefined;
+    const exited = new Promise<number | null>((r) => (settle = r));
+    const c = { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill: () => settle(null), exited, end: (code: number) => settle(code) };
+    const said: string[] = [];
+    let buf = '';
+    c.stdin.setEncoding('utf8').on('data', (d: string) => {
+      buf += d;
+      const parts = buf.split('\n');
+      buf = parts.pop()!;
+      said.push(...parts);
+    });
+    return { ...c, said };
+  };
+  const until = async (f: () => boolean) => {
+    for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 10));
+    expect(f()).toBe(true);
+  };
+  const ID = 'ab'.repeat(16);
+  const token = 'c'.repeat(64);
+  const start = (exec?: CommandRunnerFn, timeoutMs = 5000) => {
+    const harness = fake();
+    const worker = fake();
+    const out = pairHarness({ harness, worker, token, timeoutMs, ...(exec ? { exec } : {}) });
+    const ask = (m: object) => harness.stdout.write(`${JSON.stringify(m)}\n`);
+    const pass = () => {
+      harness.stderr.write(`\nVF-HARNESS-RESULT ${token} {"ok":true,"assertions":1,"exits":[]}\n`);
+      setTimeout(() => harness.end(0), 50);
+    };
+    return { harness, worker, out, ask, pass };
+  };
+
+  it("the code host sees the host broker's own ids, never a harness id, and its reply goes back under the harness id", async () => {
+    const t = start();
+    t.ask({ id: ID, op: 'call', module: 'src/add.js', export: null, args: [2, 3] });
+    await until(() => t.worker.said.length === 1);
+    const seen = JSON.parse(t.worker.said[0]!) as { id: string };
+    expect(t.worker.said[0]).not.toContain(ID);
+    expect(seen).toEqual({ id: expect.stringMatching(/^[0-9a-f]{32}$/) as string, op: 'call', module: 'src/add.js', export: null, args: [2, 3] });
+    t.worker.stdout.write(`${JSON.stringify({ id: seen.id, ok: true, value: 5 })}\n`);
+    await until(() => t.harness.said.length === 2); // token, then the reply
+    expect(JSON.parse(t.harness.said[1]!)).toEqual({ id: ID, ok: true, value: 5 });
+    t.pass();
+    expect((await t.out).status).toBe('pass');
+  });
+
+  it('only known fields of a reply reach the harness', async () => {
+    const t = start();
+    t.ask({ id: ID, op: 'get', module: 'm', export: 'x' });
+    await until(() => t.worker.said.length === 1);
+    t.worker.stdout.write(`${JSON.stringify({ id: (JSON.parse(t.worker.said[0]!) as { id: string }).id, ok: true, value: 1, extra: 'y', token: 'z' })}\n`);
+    await until(() => t.harness.said.length === 2);
+    expect(JSON.parse(t.harness.said[1]!)).toEqual({ id: ID, ok: true, value: 1 });
+    t.harness.kill();
+    await t.out;
+  });
+
+  it('a command never reaches the code host: the host runs it and answers', async () => {
+    const asked: unknown[] = [];
+    const t = start(async (r) => {
+      asked.push(r);
+      return { code: 3, stdout: 'o', stderr: 'e' };
+    });
+    t.ask({ id: ID, op: 'exec', cmd: ['x', 'y'], input: 'in', timeoutMs: 1234 });
+    await until(() => t.harness.said.length === 2);
+    expect(asked).toEqual([{ cmd: ['x', 'y'], input: 'in', timeoutMs: 1234 }]);
+    expect(JSON.parse(t.harness.said[1]!)).toEqual({ id: ID, ok: true, value: { code: 3, signal: null, stdout: 'o', stderr: 'e' } });
+    expect(t.worker.said).toEqual([]);
+    t.harness.kill();
+    await t.out;
+  });
+
+  it.each([
+    ['a command that failed', async () => ({ failed: 'x' })],
+    ['a runner that throws', async () => Promise.reject(new Error('x'))],
+    ['no runner at all', undefined],
+  ] as [string, CommandRunnerFn | undefined][])('%s is the fault exec_failed', async (_n, exec) => {
+    const t = start(exec);
+    t.ask({ id: ID, op: 'exec', cmd: ['x'], input: '', timeoutMs: 1 });
+    await until(() => t.harness.said.length === 2);
+    expect(JSON.parse(t.harness.said[1]!)).toMatchObject({ id: ID, ok: false, fault: 'exec_failed' });
+    t.harness.kill();
+    await t.out;
+  });
+
+  it('commands run one at a time, in order, and a later call waits for an earlier command', async () => {
+    const log: string[] = [];
+    const t = start(async ({ cmd }) => {
+      log.push(`+${cmd[0]}`);
+      await new Promise((r) => setTimeout(r, 60));
+      log.push(`-${cmd[0]} ${t.worker.said.length}`);
+      return { code: 0, stdout: '', stderr: '' };
+    });
+    t.ask({ id: '1'.repeat(32), op: 'exec', cmd: ['a'], input: '', timeoutMs: 1000 });
+    t.ask({ id: '2'.repeat(32), op: 'exec', cmd: ['b'], input: '', timeoutMs: 1000 });
+    t.ask({ id: '3'.repeat(32), op: 'ping' });
+    await until(() => t.worker.said.length === 1);
+    expect(log).toEqual(['+a', '-a 0', '+b', '-b 0']);
+    t.harness.kill();
+    await t.out;
+  });
+
+  it('a command still queued when the harness ends is never started', async () => {
+    const ran: string[] = [];
+    const t = start(async ({ cmd }) => {
+      ran.push(cmd[0]!);
+      await new Promise((r) => setTimeout(r, 150));
+      return { code: 0, stdout: '', stderr: '' };
+    });
+    t.ask({ id: '1'.repeat(32), op: 'exec', cmd: ['a'], input: '', timeoutMs: 1000 });
+    t.ask({ id: '2'.repeat(32), op: 'exec', cmd: ['b'], input: '', timeoutMs: 1000 });
+    await until(() => ran.length === 1);
+    t.pass();
+    await t.out;
+    await new Promise((r) => setTimeout(r, 250));
+    expect(ran).toEqual(['a']);
+  });
+
+  const CALL = { id: ID, op: 'call', module: 'm', export: null, args: [] };
+  it.each([
+    ['not JSON', () => 'nope'],
+    ['an empty line', () => ''],
+    ['an array', () => '[]'],
+    ['null', () => 'null'],
+    ['an unknown id', () => JSON.stringify({ id: 'f'.repeat(32), ok: true, value: 5 })],
+    ['a harness id', () => JSON.stringify({ id: ID, ok: true, value: 5 })],
+    ['an id that is not a string', () => JSON.stringify({ id: 1, ok: true, value: 5 })],
+    ['an inherited property name as id', () => JSON.stringify({ id: 'constructor', ok: true })],
+    ['a second reply to the same id', (id: string) => [1, 2].map((value) => JSON.stringify({ id, ok: true, value })).join('\n')],
+    ['a line over the limit', () => 'x'.repeat(40 * 1024 * 1024)],
+    // Code under test can write these bytes itself; the host must not throw on them.
+    ['a fault that cannot be turned into text', (id: string) => `{"id":"${id}","ok":false,"fault":{"toString":0,"valueOf":0}}`],
+  ] as [string, (id: string) => string][])('code host output: %s ends the run as protocol_error, even if the harness then reports a pass', async (_n, line) => {
+    const t = start();
+    t.ask(CALL);
+    await until(() => t.worker.said.length === 1);
+    t.pass();
+    t.worker.stdout.write(`${line((JSON.parse(t.worker.said[0]!) as { id: string }).id)}\n`);
+    expect(await t.out).toMatchObject({ status: 'error', category: 'protocol_error' });
+  });
+
+  it('an unterminated line over the limit is cut off too', async () => {
+    const t = start();
+    t.worker.stdout.write('x'.repeat(40 * 1024 * 1024));
+    expect(await t.out).toMatchObject({ status: 'error', category: 'protocol_error' });
+  });
+
+  it.each([
+    ['not JSON', 'nope'],
+    ['an unknown op', JSON.stringify({ id: ID, op: 'eval' })],
+    ['a bad id', JSON.stringify({ id: 'x', op: 'ping' })],
+    ['an id used twice', [CALL, CALL].map((m) => JSON.stringify(m)).join('\n')],
+  ])('harness output: %s ends the run as protocol_error', async (_n, line) => {
+    const t = start();
+    t.harness.stdout.write(`${line}\n`);
+    expect(await t.out).toMatchObject({ status: 'error', category: 'protocol_error' });
+  });
+
+  it.each([
+    ['no command', []],
+    ['not strings', [1]],
+    ['a NUL byte', ['a\0b']],
+    ['an option instead of a program', ['-c', 'x']],
+  ])('a command request with %s is not run', async (_n, cmd) => {
+    let ran = 0;
+    const t = start(async () => {
+      ran++;
+      return { code: 0, stdout: '', stderr: '' };
+    });
+    t.ask({ id: ID, op: 'exec', cmd, input: '', timeoutMs: 1000 });
+    await until(() => t.harness.said.length === 2);
+    expect(JSON.parse(t.harness.said[1]!)).toMatchObject({ ok: false, fault: 'exec_failed' });
+    expect(ran).toBe(0);
+    t.harness.kill();
+    await t.out;
+  });
+
+  it('the code host itself refuses to run a command', () => {
+    const dir = makeTempDir('vf-ch-');
+    writeFileSync(join(dir, 'worker.js'), WORKER_SOURCE);
+    const r = spawnSync(process.execPath, [join(dir, 'worker.js')], { cwd: dir, encoding: 'utf8', input: `${JSON.stringify({ id: ID, op: 'exec', cmd: ['node', '-e', 'console.log(1)'] })}\n` });
+    expect(JSON.parse(r.stdout)).toMatchObject({ id: ID, ok: false, fault: 'bad_request' });
+  });
+
+  it.runIf(process.platform !== 'win32')('the code host creates group-writable files', async () => {
+    const add = "module.exports = () => { require('fs').writeFileSync('made', ''); return (require('fs').statSync('made').mode & 0o777).toString(8); };";
+    expect(await run(add, "module.exports = async ({ call, assert }) => { assert.strictEqual(await call('src/add.js', null), '664'); };\n")).toMatchObject({ status: 'pass' });
   });
 });

@@ -172,7 +172,11 @@ export class HardenedContainerDriver implements RoomDriver {
       args.push('--env', `TMPDIR=${opts.tmpdir}`);
     }
     args.push(handle.id, ...cmd);
-    const r = await this.runner('docker', args, { timeoutMs: opts.timeoutMs, ...(opts.input !== undefined ? { input: opts.input } : {}) });
+    const r = await this.runner('docker', args, {
+      timeoutMs: opts.timeoutMs,
+      ...(opts.input !== undefined ? { input: opts.input } : {}),
+      ...(opts.maxOutputBytes !== undefined ? { maxOutputBytes: opts.maxOutputBytes } : {}),
+    });
     if (r.timedOut) {
       // The exec'd process would outlive the CLI: kill the whole room unless the caller cleans up itself.
       if (!opts.keepOnTimeout) await this.destroy(handle);

@@ -8,12 +8,12 @@ import { VfError } from '../errors.js';
 import type { ApprovedSuite } from '../examiner/examiner-room.js';
 import { PREP_IMAGES } from '../rooms/images.js';
 import { assertSafeHostSource } from '../rooms/transfer.js';
-import type { RoomDriver, RoomHandle } from '../rooms/types.js';
+import type { RoomDriver, RoomExecResult, RoomHandle } from '../rooms/types.js';
 import type { CommandRunner } from '../util/exec.js';
 import { buildTar } from '../util/tar.js';
 import type { TarInput } from '../util/tar.js';
 import { HARNESS_SOURCE, NODE_FLAGS, WORKER_SOURCE, pairHarness, restsOnExitCodes } from './harness-runtime.js';
-import type { ChildLike, ExecControl, HarnessOutcome } from './harness-runtime.js';
+import type { ChildLike, CommandOutcome, CommandRequest, ExecControl, HarnessOutcome } from './harness-runtime.js';
 import { parseVerdict } from './verdict-parser.js';
 import type { ParsedVerdict } from './verdict-parser.js';
 
@@ -21,8 +21,14 @@ import type { ParsedVerdict } from './verdict-parser.js';
 export const RUNNER_USER = { name: 'runner_app', uid: 10001, gid: 10001 } as const;
 /** Separate identity for the hidden-test harness: holds the test source and the pass authority. */
 export const HARNESS_USER = { name: 'judge_harness', uid: 10002, gid: 10002 } as const;
+/**
+ * Identity for commands a hidden test runs (PR #5 slice 2): shares files with the code host through the group, and
+ * cannot signal it, debug it, or open its memory or file descriptors.
+ */
+export const COMMAND_USER = { name: 'command_app', uid: 10003, gid: RUNNER_USER.gid } as const;
 const RUNNER = `${RUNNER_USER.uid}:${RUNNER_USER.gid}`;
 const HARNESS = `${HARNESS_USER.uid}:${HARNESS_USER.gid}`;
+const COMMAND = `${COMMAND_USER.uid}:${COMMAND_USER.gid}`;
 const ROOT = '0:0';
 
 /** Root-owned trees outside the runner_app-writable /workspace (QA PR #4 defect K). */
@@ -35,9 +41,32 @@ export const JUDGE_PATHS = {
   nodeModules: '/node_modules',
   pythonPath: '/vf-python',
 } as const;
-/** Run as runner_app, which owns everything inside both trees; root checks the result before any test runs. */
-const WIPE =
-  'kill -9 -1 2>/dev/null; cd /; find /workspace /tmp -mindepth 1 -maxdepth 1 ! -type l -exec chmod -R u+rwX {} + 2>/dev/null; find /workspace /tmp -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; true';
+/**
+ * Run as each untrusted uid in turn: kill its processes, open the directories only it can open to the group, then
+ * remove everything. Root checks the result before any test runs.
+ */
+const wipe = (uid: number) =>
+  `kill -9 -1 2>/dev/null; cd /; find /workspace /tmp -mindepth 1 -type d -user ${uid} ! -perm -0770 -exec chmod ug+rwx {} \\; 2>/dev/null; find /workspace /tmp -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; true`;
+/**
+ * Starts one command (`sh -c START vf <marker> <command...>`). The marker proves that it started: an error of docker
+ * itself also ends with exit code 1. The umask applies to this process only, and lockdown leaves it nothing to write
+ * outside /workspace and /tmp.
+ */
+const START = 'printf "%s\\n" "$1" >&2; shift; umask 002; exec "$@"';
+/** As when the worker ran commands through spawnSync. */
+const MAX_COMMAND_OUTPUT = 16 * 1024 * 1024;
+
+/**
+ * Defect O: `docker exec` reports a failed start as 125 to 127 and a death by signal n as 128 + n. Neither is an
+ * answer of the command, so a program that exits with one of these codes by itself also counts as failed.
+ */
+export function commandOutcome(r: RoomExecResult, marker: string): CommandOutcome {
+  if (r.timedOut) return { failed: 'timed out' };
+  if (r.exitCode === null) return { failed: 'killed, or printed too much' };
+  if (!r.stderr.startsWith(`${marker}\n`)) return { failed: 'did not start' };
+  if ((r.exitCode >= 125 && r.exitCode <= 127) || (r.exitCode > 128 && r.exitCode <= 192)) return { failed: `did not start or was killed (${r.exitCode})` };
+  return { code: r.exitCode, stdout: r.stdout, stderr: r.stderr.slice(marker.length + 1) };
+}
 const GUARD = `${JUDGE_PATHS.judge}/judge_guard.js`;
 
 /**
@@ -59,7 +88,7 @@ const find = (id) => {
   return null;
 };
 /**
- * Invariant (QA PR #4 defect N): no path is both writable by runner_app and reachable by the harness user.
+ * Invariant (QA PR #4 defect N): no path is both writable by an untrusted uid (runner_app, command_app) and reachable by the harness user.
  * Root owns the two runner_app trees, so their 0770 mode cannot be changed by runner_app. Everything else
  * loses world-write (/var/tmp, /dev/shm, /dev/mqueue, ...); anything that cannot be fixed fails closed.
  */
@@ -67,6 +96,21 @@ const sharedOk = (p) => {
   const st = fs.lstatSync(p);
   if (!st.isDirectory() || st.uid !== 0 || st.gid !== 10001 || (st.mode & 0o7777) !== 0o770) die('unsafe ' + p);
 };
+/** No process of an earlier check or attempt is left, under any room uid (zombies cannot run). Killed ones get a moment to go. */
+function verifyIdle() {
+  if (process.env.VF_JUDGE_BASE) return; // unit tests on the host
+  const ROOM_UIDS = [10001, 10002, 10003];
+  const running = () => fs.readdirSync('/proc').filter((n) => /^\d+$/.test(n)).some((n) => {
+    let t;
+    try { t = fs.readFileSync('/proc/' + n + '/status', 'utf8'); } catch { return false; }
+    const uids = (/^Uid:\s+(.*)$/m.exec(t) || ['', ''])[1].split(/\s+/).map(Number);
+    return !/^State:\s+[ZX]/m.test(t) && uids.some((u) => ROOM_UIDS.includes(u));
+  });
+  for (let i = 0; running(); i++) {
+    if (i >= 30) die('a process of an earlier attempt is still running');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  }
+}
 /** QA PR #4 defect S: /workspace holds exactly the submitted files, byte for byte, and /tmp is empty. */
 function verifyWorkspace() {
   const host = process.env.VF_JUDGE_BASE; // unit tests on the host
@@ -89,7 +133,7 @@ function verifyWorkspace() {
   if (fs.readdirSync('/tmp').length !== 0) die('/tmp is not empty');
 }
 function lockdown() {
-  const RUN = 10001, SHARED = ['/workspace', '/tmp'];
+  const UNTRUSTED = [10001, 10003], SHARED = ['/workspace', '/tmp'];
   for (const p of SHARED) sharedOk(p);
   const walk = (p) => {
     if (p === '/proc' || p === '/sys' || SHARED.includes(p)) return;
@@ -99,7 +143,7 @@ function lockdown() {
       fs.chmodSync(p, st.mode & 0o7777 & ~0o002);
       st = fs.lstatSync(p);
     }
-    if (st.mode & 0o002 || st.uid === RUN || (st.gid === RUN && st.mode & 0o020)) die('worker-writable path outside its trees: ' + p);
+    if (st.mode & 0o002 || UNTRUSTED.includes(st.uid) || (st.gid === 10001 && st.mode & 0o020)) die('worker-writable path outside its trees: ' + p);
     if (!st.isDirectory()) return;
     let names;
     try { names = fs.readdirSync(p); } catch (e) { if (st.mode & 0o001) throw e; return; }
@@ -116,8 +160,10 @@ if (cmd === 'record') {
   // Host unit tests point VF_JUDGE_BASE at a temp dir; in the room nothing can set it for this root exec.
   if (!process.env.VF_JUDGE_BASE) lockdown();
 } else if (cmd === 'verify-workspace') {
+  verifyIdle();
   verifyWorkspace();
 } else if (cmd === 'finalize') {
+  verifyIdle();
   const order = [...M.visible.map((x) => x.id), ...M.hidden.map((x) => x.id)];
   const rs = read().sort((x, y) => order.indexOf(x.id) - order.indexOf(y.id));
   const v = {
@@ -158,9 +204,9 @@ export interface JudgeOutcome extends ParsedVerdict {
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
 /**
- * AC-5: one fresh offline Judge (`--network=none`, no egress, no secrets, cap-drop ALL) with three
- * identities: root (guard, nonce, verdict), runner_app (code under test, /workspace), and the harness
- * (hidden test source and pass authority). Every failure path is `could_not_check`; the room is always destroyed.
+ * AC-5: one fresh offline Judge (`--network=none`, no egress, no secrets, cap-drop ALL) with four
+ * identities: root (guard, nonce, verdict), runner_app (code host and visible checks, /workspace), command_app
+ * (commands of hidden tests), and the harness (hidden test source and pass authority). Every failure path is `could_not_check`; the room is always destroyed.
  */
 export async function runJudge(o: {
   driver: JudgeDriver;
@@ -174,6 +220,8 @@ export async function runJudge(o: {
   suite: { suite: ApprovedSuite; files: Map<string, Buffer> } | null;
   testTimeoutMs?: number;
   totalTimeoutMs?: number;
+  /** How long a killed command may take to end before the run is could_not_check. */
+  commandGraceMs?: number;
 }): Promise<JudgeOutcome> {
   const nonce = randomBytes(32).toString('hex');
   const logs: JudgeOutcome['logs'] = [];
@@ -219,7 +267,7 @@ export async function runJudge(o: {
       { path: 'tmp', type: 'dir', mode: 0o770, uid: 0, gid: RUNNER_USER.gid },
       { path: 'workspace', type: 'dir', mode: 0o770, uid: 0, gid: RUNNER_USER.gid },
     ];
-    walkInto(wsItems, ws, 'workspace', RUNNER_USER.uid, RUNNER_USER.gid);
+    walkInto(wsItems, ws, 'workspace', RUNNER_USER.uid, RUNNER_USER.gid, 0o020); // commands write through the group
     const submitted = wsItems.slice(2).map((i) => ({ ...i, rel: i.path.slice('workspace/'.length) }));
     const workspaceManifest = {
       dirs: submitted.filter((i) => i.type === 'dir').map((i) => i.rel),
@@ -279,12 +327,13 @@ export async function runJudge(o: {
       await record(c.id, r.exitCode, r.timedOut);
     }
 
-    // 5. Hidden tests: harness (uid 10002, owns the test file) <-> worker (runner_app), host-brokered pipes.
+    // 5. Hidden tests: harness (uid 10002, owns the test file) <-> host broker <-> code host (runner_app) for calls,
+    //    and one `docker exec` as command_app per command.
     //    Every attempt gets a fresh harness, worker, temp dir, /tmp, and workspace.
     const freshen = async () => {
-      await o.driver.run(h, ['sh', '-c', WIPE], { user: RUNNER, workdir: '/', timeoutMs: 60_000, keepOnTimeout: true });
+      for (const u of [COMMAND_USER, RUNNER_USER]) await o.driver.run(h, ['sh', '-c', wipe(u.uid)], { user: `${u.uid}:${u.gid}`, workdir: '/', timeoutMs: 60_000, keepOnTimeout: true });
       await o.driver.copyInTar(h, wsTar, '/');
-      await guard(['verify-workspace']); // root: exactly the submitted patch, or could_not_check (QA defect S)
+      await guard(['verify-workspace']); // root: nothing still running, exactly the submitted patch, or could_not_check (QA defect S)
     };
     const restingOnExitCodes: string[] = [];
     const inspected = new Set<string>();
@@ -303,10 +352,27 @@ export async function runJudge(o: {
       );
       const worker = o.driver.spawnExec(h, ['node', ...NODE_FLAGS, `${JUDGE_PATHS.runtime}/worker.js`], { user: RUNNER, workdir: '/workspace', tmpdir: '/tmp' });
       const harness = o.driver.spawnExec(h, ['node', ...NODE_FLAGS, `${JUDGE_PATHS.runtime}/harness.js`, file], { user: HARNESS, workdir: dir, tmpdir: `${dir}/tmp` });
-      const out = await pairHarness({ harness, worker, token: randomBytes(32).toString('hex'), timeoutMs: limitMs, control });
+      const running = new Set<Promise<unknown>>();
+      const exec = (r: CommandRequest): Promise<CommandOutcome> => {
+        const marker = randomBytes(16).toString('hex');
+        const p = o.driver
+          .run(h, ['sh', '-c', START, 'vf', marker, ...r.cmd], { user: COMMAND, workdir: '/workspace', tmpdir: '/tmp', input: r.input, timeoutMs: Math.max(1, Math.min(r.timeoutMs, deadline - Date.now())), maxOutputBytes: MAX_COMMAND_OUTPUT, keepOnTimeout: true })
+          .then((x) => commandOutcome(x, marker));
+        running.add(p);
+        const gone = () => void running.delete(p);
+        p.then(gone, gone);
+        return p;
+      };
+      const out = await pairHarness({ harness, worker, token: randomBytes(32).toString('hex'), timeoutMs: limitMs, control, exec });
       if (out.inspector) inspected.add(t.id);
-      await killAll(RUNNER);
-      await killAll(HARNESS, `rm -rf ${dir}; `);
+      await Promise.all([killAll(RUNNER), killAll(COMMAND), killAll(HARNESS, `rm -rf ${dir}; `)]);
+      // Ending the docker client does not end the process in the room, and a command that was still starting is not hit
+      // by the first kill: repeat until every client has returned. verify-workspace and finalize then check the room.
+      for (const giveUp = Date.now() + (o.commandGraceMs ?? 15_000); running.size > 0; ) {
+        if (Date.now() > giveUp) throw new VfError('a command could not be ended');
+        await Promise.race([Promise.allSettled([...running]), new Promise((r) => setTimeout(r, 200))]);
+        if (running.size > 0) await killAll(COMMAND);
+      }
       return out;
     };
     for (const t of stopped ? [] : (o.suite?.suite.tests ?? [])) {
@@ -347,16 +413,16 @@ export async function runJudge(o: {
   }
 }
 
-function walkInto(items: TarInput[], abs: string, rel: string, uid: number, gid: number): void {
+function walkInto(items: TarInput[], abs: string, rel: string, uid: number, gid: number, extraMode = 0): void {
   for (const name of readdirSync(abs).sort()) {
     const a = join(abs, name);
     const r = `${rel}/${name}`;
     const st = lstatSync(a);
     if (st.isDirectory()) {
-      items.push({ path: r, type: 'dir', mode: 0o755, uid, gid });
-      walkInto(items, a, r, uid, gid);
+      items.push({ path: r, type: 'dir', mode: 0o755 | extraMode, uid, gid });
+      walkInto(items, a, r, uid, gid, extraMode);
     } else if (st.isFile()) {
-      items.push({ path: r, type: 'file', mode: process.platform !== 'win32' && (st.mode & 0o111) !== 0 ? 0o755 : 0o644, uid, gid, data: readFileSync(a) });
+      items.push({ path: r, type: 'file', mode: (process.platform !== 'win32' && (st.mode & 0o111) !== 0 ? 0o755 : 0o644) | extraMode, uid, gid, data: readFileSync(a) });
     } else {
       throw new VfError(`unsupported file in judge input: ${r}`);
     }

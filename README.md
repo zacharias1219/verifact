@@ -14,6 +14,7 @@ In development, with no release. The full task loop is incomplete.
 | Secret scanner, risk classifier, offline dependency prep | Built as modules |
 | Examiner room, offline Judge, verdict parser | Built as modules; PR #4 merged without a QA PASS |
 | Inspector-route fix (defect V) | Merged in PR #5 with a QA PASS for that route only |
+| Commands outside the code host (PR #5 slice 2) | Builder-tested; QA access checks done on `1adf381`; recheck of the latest revision pending |
 | `vf run`, `vf apply`, `vf list`, `vf inspect` | Planned |
 | `vf attacks`, golden eval suite | Planned |
 
@@ -24,7 +25,7 @@ Before the PR #4 merge, the live Docker suite at `81ed588` recorded 1,445 passed
 1. A secret scan runs before committed files enter any room. No host folder is mounted.
 2. The Examiner room sees the task and starting commit, and drafts hidden tests for human approval.
 3. The Builder room produces a patch. Model keys stay on the host behind a proxy.
-4. The Judge room runs with no network. Code under test runs as an unprivileged user, separate from the hidden tests and the harness.
+4. The Judge room runs with no network. Loaded code runs in a code host under one unprivileged user, and each command a hidden test runs starts outside it under another. Both are separate from the hidden tests and the harness.
 5. The host parses a strict verdict and signs the record with Ed25519.
 
 This is the target flow; `vf run` will connect these parts.
@@ -50,12 +51,22 @@ Known and accepted limits of a black-box judge:
 
 1. **Judge detection.** A patch can detect that it is being judged and behave correctly only there. A black-box judge cannot prevent this. Randomizing the runtime path per run is planned as a partial mitigation; the path is fixed in the current code.
 2. **Inspector and same-user access (defect V, strike 1).** The inspector route is closed on `main` as of `34b8778`: both processes start with `--disable-sigusr1` and handle SIGUSR1, the debugger-opening routes are refused, the guard is loaded into every worker thread, and an opened or refused debugger turns a `pass` into `could_not_check` (a real `fail` stays `fail`). This closes one route; the defect class stays open.
-   - **Open and untested, owned by the out-of-process split slice:** `/proc/<pid>/fd`, worker memory, `execve`, native addons, and code that drives itself.
+   - **Out-of-process split (PR #5 slice 2):** commands run under a third uid outside the code host (see the specification).
+     - **Refused to a command, measured:** signalling the code host, listing its descriptors, opening its request and reply pipes, reading its environment and following its working directory were allowed on `31389ba` and are refused on the split. Independent QA measured this on `1adf381`, and a live test in `tests/integration/judge-split-live.test.ts` holds it. QA has not yet judged the revision that adds the test.
+     - **Unproven, memory:** the kernel refused `/proc/<pid>/mem` of the code host on `31389ba` too, so the split gets no credit for it.
+     - **Unproven, survival into the next attempt:** the independent case for a process outliving its attempt did not succeed on `31389ba` either, which already cleaned it up. Checks on the split find nothing left, which is not a before and after proof.
+   - **Open:** `execve`, native addons, code that drives itself, and any process the code host starts itself, which shares its uid and therefore that access.
    - **Start-up windows:** the worker thread window is reachable and exploitable without the fix, and closed by it. The worker process window (a signal before its handlers exist) is a separate surface, still not shown reachable by a patch.
    - **Evidence limits:** measured on Windows 11, Docker Desktop and `node:22-alpine` only. Node older than 22.14 rejects `--disable-sigusr1`. The worker and harness SIGUSR1 handlers and the thread constructor guard have no live red test of their own; they are defence in depth behind the opener pins. The PASS rests on the Red Team Attacker's attacks plus QA's own, and QA's self-authored variants remain filter-limited.
-3. **Forged worker replies.** Code in the worker can observe request ids and forge replies. This is an accepted limit with no defect opened: it adds no capability beyond judge detection (limit 1).
+3. **False replies from the code host.** Code in the code host can answer its own calls falsely. Since PR #5 slice 2 it sees only ids the broker creates. This is an accepted limit with no defect opened: it adds no capability beyond judge detection (limit 1). Independent QA measured such a case as `pass` on `31389ba` and on `1adf381`.
 4. **Late exit.** Code that throws correctly and exits about 8 ms or more later can satisfy a negative assertion. Treated as theoretical.
 5. **Verified platform.** The Judge lockdown is verified on `node:22-alpine` with Docker Desktop on Windows only. Other images and hosts are unverified.
+6. **Leftovers inside one attempt.** Commands are not killed between each other, so that a server started by one command can answer the next. A process left by one command shares the uid of later commands and could alter what they print. Accepted. This comes from reading the code and is unmeasured. The processes of both untrusted uids are killed between attempts.
+7. **Between the code host and commands.** They share files and the room's loopback interface. Loopback between them is not blocked. **The split does not close the loopback debugger route; the inspector guards of limit 2 do, so they stay required.** Measured by QA on `1adf381` with the guards removed from a scratch copy: commands still reached a debugger that the code host opened; two cases returned `pass`, and three more passed inside the harness and were stopped only by the final host check for an opened debugger. With the guards in place those cases are green. The older cases in which a command signals its parent do not reach the code host since the split (the parent id is 0), so they test neither the guards nor the split. That blocking loopback per uid is unavailable in this room comes from reading the code and is unmeasured. A live test finds no IP socket and no named unix socket in a room that runs no such server, so the broker and the harness offer nothing to connect to.
+8. **File shapes that can fail a correct patch.**
+   - **Measured:** a directory made with `mkdtemp` is `0700`. A command is refused one that a call made, and a call is refused one that a command made: permission denied both ways, where `31389ba` allowed both. A live test holds this. A command cannot change the mode or owner of a submitted file or directory, or set explicit timestamps on a submitted file, because it does not own them (QA, `1adf381`).
+   - **Read from the code, unmeasured:** any other file or directory that one untrusted uid deliberately creates as `0600` or `0700` and the other must open; on a Windows host, a single command line longer than about 32,000 characters.
+9. **Exit codes treated as faults.** A command that exits with 125 to 127 or 129 to 192 counts as not run or killed, so a test that expects such a code fails.
 
 There is also open work: in measured cases, a wrong patch can still get `pass` when a hidden test relies on weak output or side-effect evidence. A stricter evidence rule and an empty-workspace control are planned in later slices.
 
