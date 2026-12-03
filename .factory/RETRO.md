@@ -2,7 +2,7 @@
 
 - Status: Greenfield baseline initialized on 2026-11-27. Defect traces append to `.factory/TRACE-LOG.jsonl` during PR QA loops.
 
-## Milestone Retro — PR #8 (Out-of-Process Split, merged `80eedb9`, 2026-12-04)
+## Milestone Retro: PR #8 (Out-of-Process Split, merged `80eedb9`, 2026-12-04)
 
 ### Two-PR Pilot Record (PR 1 of 2 under 1 Dec Claude Sonnet 5.5 high + fresh-chat + defensive QA)
 - **PR / Revision:** PR #8 (`feat/pr5-out-of-process-split`, head `240db8c`, merged to `main` at `80eedb9`, base `31389ba`).

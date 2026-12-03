@@ -1,19 +1,34 @@
 # Rolling Handoff - verifact
-- Last Merged PR: PR #8 (out-of-process split of worker and code under test) squash-merged into `main` at `80eedb9` (2026-12-04, QA PASS on `240db8c`, review `PRR_kwDOV-cmIc8AAAABb_ewhw`)
-- Current Branch / Active PR: `main` (`80eedb9`), no active PR; milestone retro recorded in `.factory/RETRO.md` (local `.factory/RETRO.md` and `HANDOFF.md` updates ready for next PR branch)
+- Last Merged PR: PR #8 (out-of-process split) squash-merged into `main` at `80eedb9` (2026-12-04, QA PASS on `240db8c`).
+- Current Branch: `feat/pr5-evidence-empty-workspace` off `80eedb9` (PR #5 slice 3, pilot PR 2 of 2). Built, independent QA owed. Not merged.
+- Verified revision (`src` and tests): `35426e1`. Later commits on the branch change `.factory/` only.
 
-## Verified Baseline on `main` (`80eedb9`, PR #8)
-- Checks on `240db8c` (Windows 11, Node 25.9.0 & 22.23.5, `node:22-alpine`): lint/typecheck/build clean; unit 1429 passed / 169 skipped; clean full live 1580 passed / 0 failed / 18 skipped (432 s); full live + 80 cleanup copies 1700 passed / 0 failed; QA holdouts 24/24; 0 leftover containers/networks; CI 5/5 green.
-- Architecture shipped: host broker (`pairHarness`) mediates harness (uid `10002`), code host (uid `10001`), and per-command `docker exec` (uid `10003:10001`). Live denial test + control proves commands are refused code-host signals, fds, request/reply pipes, env, cwd, and `mkdtemp` folders both ways (red on `31389ba`).
-- V guards stay required (close loopback debugger route; split does not). `T marker by file mode` and `T a signal to the worker` now expect `fail` (red on `31389ba`). Five `V parent id 0` cases relabeled.
-- Cost (20 CLI tests, `1adf381`/`09f249a`, same `src`): 77–81.6 s (1 cmd), 200–224.8 s (3 cmds) vs 300 s limit (250 s trigger).
-- Engineering decision for Topic-Lab: moving `exec` to a separate uid (`10003`) silently turned parent-signal security tests into vacuous passes (`ppid=0`); pairing every boundary shift with a red-on-base denial test + same-run control caught it (proof: `qa-attacks/verifact-pr8/EVIDENCE.md`).
+## Changed
+- Defect W (strike 1): each passing hidden test also runs against an empty workspace; a pass or an unfinished run there is `could_not_check`.
+- One requirement per hidden test (Examiner prompt, `draft-screen.ts`). The side-effect rule (T) applies only to tests that also call or get; command-only tests pass state between commands.
+- A command-only test that passes without each of its commands is `could_not_check`.
+- `JudgeOutcome.replays` and the evidence reason record timeout, fault, or not repeated, with elapsed ms and limit.
+- Existing tests changed: mixed drafts run unscreened, one R3 variant split, four split-live passes gained a repository assertion, unit expectations updated.
 
-## Accepted Limits & Open Follow-Ups (non-blocking)
-- Unproven: code-host memory protection and cross-attempt surviving process cleanup (already blocked/cleaned on `31389ba`).
-- Approved/open: self-lying code host, judge detection, same-attempt leftovers, loopback (V guards required), worker process start-up window, `execve`, native add-ons, self-driving code, loaded-machine cost, full live on Node 22 or off Windows.
-- Follow-ups: log why a replay did not finish (one-off `could_not_check` on `ec4de10`); `pr1-holdout` byte-flip 30 s timeout under heavy load.
+## Checks on `35426e1` (Windows 11, Node 25.9.0, Docker 29.9.3)
+- Lint, typecheck, build clean. Unit 1461 passed / 190 skipped.
+- Full live: 1633 passed / 0 failed / 18 skipped (846 s); 0 leftover containers and networks.
+- Red on `80eedb9` `src` with this branch's tests: unit 25 failed (3 touched files); `judge-evidence-live` 16 failed / 70 passed, same-run control green.
+- Reproduce: `VF_LIVE_DOCKER=1 npx vitest run tests/integration/judge-evidence-live.test.ts`.
+- Not run: full live on Node 22 or off Windows.
 
-## Next Slice & Dependencies
-- Next PR: per-requirement evidence rule, empty-workspace control (defect W), and PR #5 controller loop (`vf run`, `vf apply`, `vf list`, `vf inspect`, proof generator, mistakes-to-checks) in `.factory/TASKS.md`.
-- Pilot status: PR 1 of 2 complete under 1 Dec Claude Sonnet 5.5 high baseline. Obtain fresh-chat (`openbot.start_new_chat`) acknowledgements from Lead Builder and Adversarial QA & Reviewer before dispatching the next PR.
+## Cost (20 CLI tests, one run each, same day, `bd14740` `src` vs `80eedb9`, limit 300 s, trigger 250 s)
+- 1 command: 151.5 s vs 127.9 s. 3 commands: 222.2 s vs 241.3 s. 3 commands plus a setup `call`: 261.9 s vs 240.9 s.
+- The setup-call shape passes the 250 s trigger. No limit changed; Chief decision owed (scale or parallelize).
+
+## Open for the Chief
+- A command effect read through `call`/`get` beside that command's checked exit code stays `could_not_check` and is refused at drafting (same shape as T's marker; needs new draft syntax).
+- Accepted: a marker passed between two commands now passes; a vacuous command assertion beside an unasserted call still passes.
+
+## Unmeasured Limits (`SPEC.md` section 8, limit 10)
+- Any non-empty output that an empty workspace cannot produce counts as evidence. The text-based draft screen can be evaded.
+- Earlier limits stand: self-lying code host, same-attempt leftovers, loopback (V guards required), `execve`, native add-ons.
+- `pr1-holdout` byte-flip 30 s timeout under heavy load (not examined here).
+
+## Next
+- Adversarial QA & Reviewer judges the PR head. Chief decides cost trigger and call-read state. Then PR #5 controller loop (`.factory/TASKS.md`).
