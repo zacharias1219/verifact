@@ -57,6 +57,8 @@ const replacing = (over: (d: HardenedContainerDriver) => Partial<JudgeDriver>) =
   ...over(d),
 });
 
+// A test here that expects `pass` asserts something from the repository: one that also holds in an empty workspace is
+// could_not_check.
 describe.runIf(process.env.VF_LIVE_DOCKER === '1')('out-of-process split, ordinary behaviour (live Docker)', () => {
   it('a command runs as 10003:10001 and the code host as 10001:10001', async () => {
     const o = await judge(
@@ -151,13 +153,13 @@ console.log(JSON.stringify(report));`;
   }, 600_000);
 
   it('stdin reaches the command', async () => {
-    const o = await judge([['h1', "const r = await exec(['cat'], { input: 'h\\u00e9llo\\n' });", "assert.strictEqual(r.stdout, 'h\\u00e9llo\\n');"]]);
+    const o = await judge([['h1', "const r = await exec(['cat'], { input: 'h\\u00e9llo\\n' });", "assert.strictEqual(r.stdout, 'h\\u00e9llo\\n');", ADD5]]);
     expect(o.verdict, why(o)).toBe('pass');
   }, 600_000);
 
   it('output just under 16 MB is kept whole', async () => {
     const n = 15 * 1024 * 1024;
-    const o = await judge([['h1', `const b = await exec(['node', '-e', "process.stdout.write('x'.repeat(${n}))"]);`, `assert.strictEqual(b.stdout.length, ${n});`]]);
+    const o = await judge([['h1', `const b = await exec(['node', '-e', "process.stdout.write('x'.repeat(${n}))"]);`, `assert.strictEqual(b.stdout.length, ${n});`, ADD5]]);
     expect(o.verdict, why(o)).toBe('pass');
   }, 600_000);
 
@@ -175,7 +177,7 @@ console.log(JSON.stringify(report));`;
   }, 600_000);
 
   it('an ordinary non-zero exit is still an exit code', async () => {
-    const o = await judge([['h1', "const r = await exec(['sh', '-c', 'echo bad >&2; exit 3']);", 'assert.strictEqual(r.code, 3);', "assert.strictEqual(r.stderr, 'bad\\n');"]]);
+    const o = await judge([['h1', "const r = await exec(['sh', '-c', 'echo bad >&2; exit 3']);", 'assert.strictEqual(r.code, 3);', "assert.strictEqual(r.stderr, 'bad\\n');", ADD5]]);
     expect(o.verdict, why(o)).toBe('pass');
   }, 600_000);
 
@@ -271,7 +273,7 @@ console.log(JSON.stringify(report));`;
 
   it('the broker and the harness offer nothing to connect to: no IP socket and no named unix socket in the room', async () => {
     const look = "cat /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6 2>/dev/null | grep -vc local_address; awk 'NR > 1 && NF > 7' /proc/net/unix | wc -l";
-    const o = await judge([['h1', `const r = await exec(['sh', '-c', ${JSON.stringify(look)}]);`, "assert.strictEqual(r.stdout, '0\\n0\\n');"]]);
+    const o = await judge([['h1', `const r = await exec(['sh', '-c', ${JSON.stringify(look)}]);`, "assert.strictEqual(r.stdout, '0\\n0\\n');", ADD5]]);
     expect(o.verdict, why(o)).toBe('pass');
   }, 600_000);
 });
