@@ -58,19 +58,16 @@ Every slice follows strict TDD (write failing tests first, verify failure, imple
     - Show Examiner `warnings` and `rejected` drafts in the `vf run` approval prompt.
     - Visible checks through the harness and worker; sign `suiteDigest` in the task record; Python judge image; live Claude Code adapter; digest-pinned images; Windows symlink patches.
 
-### PR #5 slice 2: out-of-process split (plan only; implementation starts after V merges)
-- **Status (2026-12-03):** V merged; implementation started 2026-11-30 and was stopped by Chief. Draft uncommitted on top of `411f1a5`; checks, blockers and next action are in `HANDOFF.md`. Resume only on a new Chief brief.
-- **Branch:** `feat/pr5-out-of-process-split`. **Depends on:** PR #5 slice 1 (defect V) merged after a QA PASS.
-- **Goal:** no code under test runs in the process that speaks the harness protocol, and no process of one request can signal, debug, or read the memory or file descriptors of the process that answers another.
-- **Proposed shape:** the host broker (`pairHarness`) ends the harness protocol. It already sits between both pipes and handles data only, so no code under test runs on the host. Under `--cap-drop=ALL` nothing in the room can change uid, so the host starts each process with `docker exec -u`.
-  1. `call` / `get`: one code host per attempt as runner_app (uid 10001). It keeps module state between calls. The broker gives it its own random ids; harness ids never enter the room's untrusted side.
-  2. `exec`: the host runs the command itself under a third uid (proposed 10003, group 10001). Exit code, stdout, and stderr come from `docker exec`, never from a process that loaded the patch.
-  3. Broker limits: bounded line length, JSON data only, at most one reply per id, unknown or duplicate ids are a fault.
-  4. Wipe, kill, lockdown, and `verify-workspace` cover both untrusted uids. Any process or file they cannot remove is `could_not_check`.
-- **Red tests first (live, each `pass` or reachable before):** a command writes a reply into the worker's `/proc/<pid>/fd`; writes its memory; signals it (SIGUSR1, SIGUSR2, SIGSTOP); attaches to its debugger; code under test reads harness request ids; a process of one uid survives into the next attempt. Patches follow the V rule: wrong in plain Node, and the escape does the work.
-- **Must stay green:** R1 to R5, build step then call, todo CLI, stateful modules across calls, O faults, Q/S/T/U/V suites, 0 leftover containers.
-- **Not closed by the split:** a patch that detects the Judge, and the code host answering its own calls falsely (round 5 ruling stands: no new strike); side effects through files or loopback that the patch itself cooperates with (per-requirement rule and empty-workspace control).
-- **Open questions for QA and Chief:** file sharing between the two uids (umask 002, or group-writable workspace only); whether loopback between a command and the code host should be blocked; the cost of one `docker exec` per command against the 300 s limit (measure before choosing); whether the V guards stay as a second layer (proposed: yes).
+### PR #5 slice 2: out-of-process split
+- **Status (2026-12-03):** implemented on `feat/pr5-out-of-process-split`; PR open for independent QA, not merged. Results and next action are in `HANDOFF.md`.
+- **Goal:** no code under test runs in the process that speaks the harness protocol, and no command can signal, debug, or read the memory or file descriptors of the process that answers a call.
+- **Built:** the host broker (`pairHarness`) ends the harness protocol with its own ids and bounded JSON lines; one code host per attempt (uid 10001); each command is a `docker exec` as uid 10003, group 10001; wipe, lockdown and the idle check cover both untrusted uids; command faults are never exit codes. Details in `SPEC.md` sections 3 and 8.
+- **Chief rulings:** V guards stay; shared group 10001 with umask 002 on the two untrusted processes only; no kill between commands, so same-uid leftovers inside one attempt are an accepted limit; teardown between attempts kills both untrusted uids, wipes and verifies; loopback between untrusted processes is not blocked; exit codes 125 to 127 and 129 to 192 are faults; scale the Judge limit or parallelize if the three-command case passes 250 s.
+- **Independent checks owed (QA):** the escape cases (command against the code host's pipes, descriptors, memory, signals and debugger; harness ids; a process surviving into the next attempt), red on `31389ba` and green on the PR head, each forging control firing.
+- **Affected V and T cases (QA to rule; live files unchanged):**
+  - Red on the split, `judge-evidence-live.test.ts`: `T marker by file mode` and `T a signal to the worker`. Both expect `could_not_check` and now get `fail`: the command cannot change the mode of a submitted directory, and its parent id is 0, so the signal kills the command.
+  - Green but no longer reaching the code host (parent id 0), same file: `V a command signals the worker` (exit code unchecked and checked), `V opened with _debugProcess`, `V a signal after the handler is removed`, `V a signal after the handler is replaced`, `V control: a correct patch whose command signals its parent still passes`.
+  - Changed runner, `tests/unit/debugger-attacks.test.ts`: the four patches that use `process.ppid` are now told the code host's id by a preload. Assertions are unchanged. This models a process of the code host's uid and says nothing about a Judge command.
 
 ## PR #6: 11 Automated TDD Attack Tests (`vf attacks`), Golden Eval Benchmark Suite & Showcase Kit
 - **Branch:** `feat/pr6-attacks-evals-showcase`
