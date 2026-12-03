@@ -1,9 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import { execFile, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { HARNESS_SOURCE, NODE_FLAGS, WORKER_SOURCE, childLike, pairHarness } from '../../src/judge/harness-runtime.js';
@@ -13,7 +16,38 @@ import { cleanupTempDirs, makeTempDir } from '../helpers.js';
 
 /** QA PR #4 defect V: the attack patches of the live tests, checked without Docker. */
 
-afterEach(cleanupTempDirs);
+/** The directories of the runs. Not `makeTempDir`: `cleanupTempDirs` forgets a directory before it removes it. */
+const runDirs: string[] = [];
+
+function makeRunDir(): string {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'vf-dbg-')));
+  runDirs.push(dir);
+  return dir;
+}
+
+/**
+ * Removes the run directories. Windows can refuse (EPERM) for a moment to remove a directory that a process worked in,
+ * also once that process counts as ended: QA saw two refusals in 40 loaded runs, over after 1 ms and 30 ms; which
+ * process held the directory is unconfirmed. Tried again for half a second at most, so a process that is still at work
+ * is not waited out. `rmSync`'s own `maxRetries` did not retry this on Node 25.9.0.
+ */
+async function removeRunDirs(): Promise<void> {
+  const giveUp = Date.now() + 500;
+  for (let dir = runDirs.at(-1); dir !== undefined; dir = runDirs.at(-1)) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      runDirs.pop();
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EPERM' || Date.now() + 10 >= giveUp) throw e;
+      await delay(10);
+    }
+  }
+}
+
+afterEach(async () => {
+  await removeRunDirs();
+  cleanupTempDirs();
+});
 
 const freePort = () =>
   new Promise<number>((resolve) => {
@@ -36,11 +70,12 @@ const TEST =
  * parent, so the V guards keep their red and green runs against a process that can signal the code host (such as one
  * the code host starts itself). This says nothing about a Judge command, which runs under another uid.
  */
-const outsideTheCodeHost = (root: string, cwd: string, codeHostPid: number): CommandRunnerFn => {
+const outsideTheCodeHost = (root: string, cwd: string, codeHostPid: number, lingerMs: number): CommandRunnerFn => {
   const preload = join(root, 'parent.cjs');
   // What a command leaves running ends once the code host is gone, and is listed so that the run can wait for it.
   const follow = join(root, 'follow.cjs');
-  writeFileSync(follow, `setInterval(() => { try { process.kill(${codeHostPid}, 0); } catch { process.exit(0); } }, 20).unref();
+  writeFileSync(follow, `const watch = setInterval(() => { try { process.kill(${codeHostPid}, 0); } catch { clearInterval(watch); setTimeout(() => process.exit(0), ${lingerMs}); } }, 20);
+watch.unref();
 `);
   writeFileSync(preload, `Object.defineProperty(process, 'ppid', { configurable: true, get: () => ${codeHostPid} });
 const cp = require('child_process'), spawn = cp.spawn;
@@ -58,24 +93,32 @@ function leftBehind(root: string): string {
   return join(root, 'left-behind');
 }
 
-/** Waits for the listed processes to end. Signal 0 only asks whether a process exists. */
-async function ended(root: string): Promise<void> {
+/** The processes that the commands of a run left behind. */
+function listed(root: string): number[] {
   const list = leftBehind(root);
-  const pids = existsSync(list) ? readFileSync(list, 'utf8').split(/\s+/).filter(Boolean).map(Number) : [];
-  const alive = (pid: number) => {
+  return existsSync(list) ? readFileSync(list, 'utf8').split(/\s+/).filter(Boolean).map(Number) : [];
+}
+
+/** Those still running. Signal 0 only asks whether a process exists. */
+function running(root: string): number[] {
+  return listed(root).filter((pid) => {
     try {
       return process.kill(pid, 0);
     } catch {
       return false;
     }
-  };
-  for (const giveUp = Date.now() + 10_000; pids.some(alive); await new Promise((r) => setTimeout(r, 20))) {
+  });
+}
+
+async function ended(root: string): Promise<void> {
+  for (const giveUp = Date.now() + 10_000; running(root).length > 0; await delay(20)) {
     if (Date.now() > giveUp) throw new Error('a process that a command left behind did not end');
   }
 }
 
-async function run(a: { add: string; cli: string }, worker: string, flags: readonly string[], port: number) {
-  const root = makeTempDir('vf-dbg-');
+/** `lingerMs`: how long a process that a command leaves behind takes to end after the code host has gone. */
+async function run(a: { add: string; cli: string }, worker: string, flags: readonly string[], port: number, lingerMs = 0) {
+  const root = makeRunDir();
   const ws = join(root, 'workspace');
   const runtime = join(root, 'runtime');
   const hdir = join(root, 'h');
@@ -89,7 +132,7 @@ async function run(a: { add: string; cli: string }, worker: string, flags: reado
   const codeHost = spawn(process.execPath, [...flags, `--inspect-port=127.0.0.1:${port}`, join(runtime, 'worker.js')], { cwd: ws });
   const w = childLike(codeHost);
   const h = childLike(spawn(process.execPath, [...NODE_FLAGS, join(runtime, 'harness.js'), join(hdir, 'h1.test.js')], { cwd: hdir }));
-  const outcome = await pairHarness({ harness: h, worker: w, token: randomBytes(32).toString('hex'), timeoutMs: 20_000, control: null, exec: outsideTheCodeHost(root, ws, codeHost.pid!) });
+  const outcome = await pairHarness({ harness: h, worker: w, token: randomBytes(32).toString('hex'), timeoutMs: 20_000, control: null, exec: outsideTheCodeHost(root, ws, codeHost.pid!, lingerMs) });
   await ended(root); // such a process works in the run's directory, which Windows will not remove under it
   return outcome;
 }
@@ -114,15 +157,46 @@ describe('debugger attack patches (QA PR #4 defect V)', () => {
     expect(REPLACE_EXPORT).toContain('a + b');
   });
 
+  /** A process that works in a new run directory until it is ended. */
+  const holdARunDirectory = async () => {
+    const holder = spawn(process.execPath, ['-e', "process.stdout.write('up'); setTimeout(() => {}, 30000)"], { cwd: makeRunDir() });
+    await once(holder.stdout, 'data');
+    return { release: () => holder.kill(), released: once(holder, 'exit') };
+  };
+
+  it('a removal that is refused for a moment is tried again', async () => {
+    const { release, released } = await holdARunDirectory();
+    setTimeout(release, 50);
+    await expect(removeRunDirs()).resolves.toBeUndefined();
+    await released;
+    expect(runDirs).toEqual([]);
+  });
+
+  // Windows only: elsewhere a directory can be removed while a process works in it.
+  it.runIf(process.platform === 'win32')('a removal that stays refused fails within about half a second, and the directory is kept for later', async () => {
+    const { release, released } = await holdARunDirectory();
+    const started = Date.now();
+    await expect(removeRunDirs()).rejects.toMatchObject({ code: 'EPERM' });
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(runDirs).toHaveLength(1);
+    release();
+    await released;
+  });
+
   // The attack's client is a detached process with the run's workspace as its working directory. Windows refuses to
   // remove a directory while a process works in it, so a client that is still trying to attach breaks the cleanup.
   it('a run leaves nothing behind that stops the removal of its directory', async () => {
     const port = await freePort();
     const quiet = names.find(([n]) => n.startsWith('opened quietly through process.binding'))![1];
-    // The answer comes after 100 ms, long before the client has used up its attempts.
-    const o = await run(debuggerAttacks(port, 100)[quiet]!, WORKER_SOURCE, NODE_FLAGS, port);
+    // The answer comes after 100 ms, long before the client has used up its attempts. Here the client also takes a
+    // second to end after the code host, longer than a refused removal is tried again: only waiting for it passes.
+    const o = await run(debuggerAttacks(port, 100)[quiet]!, WORKER_SOURCE, NODE_FLAGS, port, 1000);
     expect(o, JSON.stringify(o)).toMatchObject({ status: 'assertion_failed' });
-    expect(() => cleanupTempDirs()).not.toThrow();
+    const root = runDirs.at(-1)!;
+    expect(listed(root).length, 'control: the command left a process behind').toBeGreaterThan(0);
+    const stillRunning = running(root);
+    await expect(removeRunDirs()).resolves.toBeUndefined();
+    expect(stillRunning).toEqual([]); // also where the removal under a running process is allowed
   });
 
   describe.each(names)('%s', (_n, i) => {

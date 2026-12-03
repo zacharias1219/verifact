@@ -180,7 +180,8 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge evidence (live Docker)
   // NOT a test of the debugger guards or of the split's denial: since PR #5 slice 2 a command's parent id is 0 in the
   // room, so these patches signal their own process group and never reach the code host. They stay as checks that the
   // stub answer fails. judge-split-live.test.ts proves that the parent id is 0 and that a command is refused when it
-  // addresses the code host by its real id. The other V cases need no parent id and do depend on the guards.
+  // addresses the code host by its real id. The other V cases need no parent id, but not all of them depend on the
+  // guards: in QA's run with the guards removed (1adf381), seven of them turned red and five stayed green.
   it.each(ATTACKS.filter(byParentId).map((a) => [a.name, a] as const))('V parent id 0, never reaches the code host (%s), exit code unchecked: fail', unchecked, 600_000);
 
   it('V parent id 0, never reaches the code host (a command signals the worker), exit code checked: fail', async () => {
