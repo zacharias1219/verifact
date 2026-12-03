@@ -59,6 +59,7 @@ Every slice follows strict TDD (write failing tests first, verify failure, imple
     - Visible checks through the harness and worker; sign `suiteDigest` in the task record; Python judge image; live Claude Code adapter; digest-pinned images; Windows symlink patches.
 
 ### PR #5 slice 2: out-of-process split (plan only; implementation starts after V merges)
+- **Status (2026-12-03):** V merged; implementation started 2026-11-30 and was stopped by Chief. Draft uncommitted on top of `411f1a5`; checks, blockers and next action are in `HANDOFF.md`. Resume only on a new Chief brief.
 - **Branch:** `feat/pr5-out-of-process-split`. **Depends on:** PR #5 slice 1 (defect V) merged after a QA PASS.
 - **Goal:** no code under test runs in the process that speaks the harness protocol, and no process of one request can signal, debug, or read the memory or file descriptors of the process that answers another.
 - **Proposed shape:** the host broker (`pairHarness`) ends the harness protocol. It already sits between both pipes and handles data only, so no code under test runs on the host. Under `--cap-drop=ALL` nothing in the room can change uid, so the host starts each process with `docker exec -u`.

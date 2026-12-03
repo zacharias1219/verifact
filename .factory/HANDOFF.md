@@ -2,6 +2,14 @@
 - Last Merged PR: PR #7 (threat model) at `31389ba`, after PR #5 slice 1 (defect V, inspector route only, QA PASS on `fbeb7cc`) at `34b8778`
 - Current Branch / Active PR: `feat/pr5-out-of-process-split` (PR #5 slice 2); V at strike 1 (the PASS closes the inspector route, not the class); Q, R, S, T, U, W at strike 1
 
+## Slice 2 stopped state (saved 2026-12-03; stopped by Chief 2026-11-30, resume only on a new Chief brief)
+- Revisions: base `31389ba`; last code/test commit `411f1a5` (pushed); no PR open for this branch
+- Draft implementation is UNCOMMITTED and unreviewed: 5 `src/` files (+253/-42) in the Builder clone `work/verifact-split`; backup patch `work/split-measure/split-draft.patch` (matches the tree)
+- Last unit run on the draft (2026-11-30 18:00, 3 files): 204 passed, 7 skipped, 0 failed
+- Last live run on the draft (18:01, `judge-split-live.test.ts`): 22 passed, 2 failed ("stdin reaches the command", "nothing to connect to"); `411f1a5` edits test escaping afterwards and has NOT been rerun
+- Not run on the draft: lint, typecheck, build, full suite, full live suite, three-command timing
+- Next action: wait for the brief; then rerun the 2 live cases, run all checks, commit the draft, open the PR
+
 ## Delivered in PR #4
 - Examiner (AC-4): pre-copy-gated snapshot + task only; mock and Claude Code adapters; `screenDrafts` rejects single bad drafts with a reason (never the whole set, except duplicate ids or filenames); reviewer `warnings` and `rejected`; a suite with no positive assertion is refused; approval commits everything approved or nothing; write-once tamper-checked suite v2. Hidden tests are harness modules `module.exports = async ({ call, get, exec, assert }) => {...}`.
 - Judge (AC-5): host `git apply`; `/verifact-judge` 0700 root; root-owned `/verifact-runtime`, `/verifact-checks`, `/node_modules`, `/vf-python`; `/verifact-harness` 0711 root; `/workspace` and `/tmp` root:10001 0770; `judge_guard lockdown`; private TMPDIR per identity.
