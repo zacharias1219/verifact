@@ -117,6 +117,11 @@ function assertionsOf(content: string): { usesExec: boolean; assertions: Asserti
     }
   }
 
+  return { usesExec, assertions: assertCalls(code) };
+}
+
+/** Every assert call in already masked code, without its message argument. */
+function assertCalls(code: string): Assertion[] {
   const assertions: Assertion[] = [];
   for (const m of code.matchAll(/\bassert\b((?:\s*\.\s*\w+)*)\s*\(/g)) {
     const open = m.index + m[0].length - 1;
@@ -126,7 +131,63 @@ function assertionsOf(content: string): { usesExec: boolean; assertions: Asserti
     const args = splitArgs(code.slice(open + 1, end - 1));
     assertions.push({ method, values: args.slice(0, method === 'ok' || method === 'ifError' || method === 'rejects' || method === 'throws' ? 1 : 2) });
   }
-  return { usesExec, assertions };
+  return assertions;
+}
+
+/** The expression that starts at `from`: up to a `;`, `,`, line end, or closing bracket outside its own brackets. */
+function expressionAt(s: string, from: number): string {
+  let i = from;
+  while (/\s/.test(s[i] ?? '')) i++;
+  const start = i;
+  for (let depth = 0; i < s.length; i++) {
+    if ('([{'.includes(s[i]!)) depth++;
+    else if (')]}'.includes(s[i]!)) {
+      if (depth-- === 0) break;
+    } else if (depth === 0 && (s[i] === ';' || s[i] === ',' || s[i] === '\n')) break;
+  }
+  return s.slice(start, i);
+}
+
+/** Whether an expression uses `token`, directly or through variables assigned from it. */
+function dataFrom(code: string, token: string): (expression: string) => boolean {
+  const names = new Set<string>([token]);
+  const uses = (e: string) => [...names].some((n) => new RegExp(`(?<![.\\w$])${n.replace(/\$/g, '\\$')}(?![\\w$])(?!\\s*:)`).test(e));
+  const assigned = [...code.matchAll(/(?:\b(?:const|let|var)\s+(\{[^=;]*\}|\[[^=;]*\]|[\w$]+)|(?<![.\w$])([\w$]+))\s*(?:=(?![=>])|\s(?:of|in)\s)/g)];
+  for (let size = 0; size !== names.size; ) {
+    size = names.size;
+    for (const m of assigned) {
+      if (!uses(expressionAt(code, m.index + m[0].length))) continue;
+      for (const name of (m[1] ?? m[2]!).match(/[A-Za-z_$][\w$]*(?![\w$])(?!\s*:)/g) ?? []) names.add(name);
+    }
+  }
+  return uses;
+}
+
+/** Replaces each call that `pattern` finds, with its arguments, by what `by` makes of the arguments. */
+function replaceCalls(code: string, pattern: RegExp, by: (args: string) => string): string {
+  for (let m; (m = pattern.exec(code)); ) {
+    const open = m.index + m[0].length - 1;
+    const end = closeParen(code, open);
+    if (end === -1) break;
+    code = `${code.slice(0, m.index)} ${by(code.slice(open + 1, end - 1))} ${code.slice(end)}`;
+  }
+  return code;
+}
+
+/**
+ * PR #5, one requirement per test: some assertion is about commands and not about call/get, and another is about
+ * call/get and not about commands. A side effect of the command could then carry the call (defect T's marker), which
+ * no replay can tell from honest setup. Setup that nothing asserts on is fine, and so is one assertion about both.
+ * Text-based and narrow, like the rest of this file.
+ */
+export function mixesRequirements(content: string): boolean {
+  let code = replaceCalls(maskLiterals(content), /(?:(?<![.\w$])|(?<=\bawait\s+\w+\s*\.\s*))exec\s*\(/, () => 'CMD__');
+  const fromCommand = dataFrom(code, 'CMD__');
+  code = replaceCalls(code, /(?:(?<![.\w$])(?:call|get)|(?<=\bawait\s+\w+\s*\.\s*)call)\s*\(/, (args) => (fromCommand(args) ? 'CMD__ LIB__' : 'LIB__'));
+  const command = dataFrom(code, 'CMD__');
+  const library = dataFrom(code, 'LIB__');
+  const about = assertCalls(code).map((a) => a.values.join(' , '));
+  return about.some((v) => command(v) && !library(v)) && about.some((v) => library(v) && !command(v));
 }
 
 /** Compares an exec's output with nothing: an empty string, or a length of zero. */

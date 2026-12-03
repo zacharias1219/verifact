@@ -326,8 +326,36 @@ describe('harness runtime (host processes)', () => {
     expect(await weak(line)).toBe(expected);
   });
 
+  // PR #5: in a test that makes no call or get, state passed from one command to a later one is not a cheat.
+  const WRITE = "['node', '-e', 'require(\"fs\").appendFileSync(\"m\",\"milk;\")']";
+  const READ = "['node', '-e', 'process.stdout.write(require(\"fs\").readFileSync(\"m\",\"utf8\"))']";
+  const SAYS = "['node', '-e', 'require(\"fs\").appendFileSync(\"m\",\"milk;\");console.log(\"added\")']";
+  it.each([
+    [false, `const a = await exec(${WRITE}); assert.strictEqual(a.code, 0); const l = await exec(${READ}); assert.strictEqual(l.code, 0); assert.strictEqual(l.stdout, 'milk;');`],
+    [false, `const a = await exec(${SAYS}); assert.strictEqual(a.code, 0); assert.match(a.stdout, /added/); const l = await exec(${READ}); assert.strictEqual(l.stdout, 'milk;');`],
+    [false, `const a = await exec(${WRITE}); assert.strictEqual(a.code, 0); const b = await exec(${WRITE}); assert.strictEqual(b.code, 0); const l = await exec(${READ}); assert.strictEqual(l.stdout, 'milk;milk;');`],
+    // The same state read through a call has the shape of defect T's marker: still refused beside the exit code.
+    [true, `const a = await exec(${WRITE}); assert.strictEqual(a.code, 0); assert.strictEqual(await call('src/add.js', 'gate', 2, 3), 5);`],
+    // A command whose effect nothing reads still lends only its exit code.
+    [true, `const a = await exec(${WRITE}); assert.strictEqual(a.code, 0); const v = await exec(${SAY5}); assert.match(v.stdout, /5/);`],
+    // W: a test that only runs commands, and needs none of them, proves nothing whatever it asserts.
+    [true, `const r = await exec(${OK}); assert.doesNotMatch(r.stderr, /Cannot find module/);`],
+    [true, `const r = await exec(${OK}); assert.ok(typeof r.stdout === 'string');`],
+    [true, `await exec(${OK}); await exec(${SAY5}); assert.ok(true);`],
+    [false, `await exec(${OK}); const r = await exec(${SAY5}); assert.match(r.stdout, /5/);`],
+  ])('commands passing state, restsOnExitCodes=%s for: %s', async (expected, line) => {
+    expect(await weak(line)).toBe(expected);
+  });
+
+  it('the report counts the calls and gets a passing test made', async () => {
+    const add = 'module.exports = (a, b) => a + b; module.exports.n = 1;';
+    const t = (line: string) => `module.exports = async ({ call, get, exec, assert }) => { ${line} assert(true); };\n`;
+    expect(await run(add, t(`await exec(${OK});`))).toMatchObject({ status: 'pass', calls: 0 });
+    expect(await run(add, t("await call('src/add.js', null, 1, 2); await get('src/add.js', 'n');"))).toMatchObject({ status: 'pass', calls: 2 });
+  });
+
   it('restsOnExitCodes fails closed when a replay is not repeatable, crashes, or gives no report', async () => {
-    const out = (status: HarnessOutcome['status'], category: string | null): HarnessOutcome => ({ status, category, assertions: 1, exits: [0], outputs: [{ stdout: '5', stderr: '' }], inspector: false, harnessExit: 0, harnessStderr: '', workerStderr: '' });
+    const out = (status: HarnessOutcome['status'], category: string | null): HarnessOutcome => ({ status, category, assertions: 1, calls: 1, exits: [0], outputs: [{ stdout: '5', stderr: '' }], inspector: false, harnessExit: 0, harnessStderr: '', workerStderr: '' });
     const pass = out('pass', null);
     expect(await restsOnExitCodes(pass, async () => out('error', 'error'))).toBe(true); // baseline does not repeat
     for (const bad of [out('timeout', null), out('error', null), out('error', 'worker_closed'), out('error', 'module_refused'), out('error', 'protocol_error')]) {

@@ -190,7 +190,7 @@ describe('runJudge', () => {
     expect(runs[0]).toMatchObject({ user: '0:0', cmd: ['node', `${JUDGE_PATHS.judge}/judge_guard.js`, 'lockdown'] });
     // Each hidden test file arrives in its own harness-owned 0700 dir as a 0400 file.
     const harnessFiles = entries.filter((e) => e.path.startsWith('verifact-harness/') && e.type === 'file');
-    expect(harnessFiles).toHaveLength(2);
+    expect(harnessFiles).toHaveLength(4); // each test, and its run against the empty workspace
     for (const e of harnessFiles) expect(e).toMatchObject({ uid: HARNESS_USER.uid, mode: 0o400 });
     expect(entries.filter((e) => e.path.startsWith('verifact-harness/') && e.type === 'dir').every((e) => e.uid === HARNESS_USER.uid && e.mode === 0o700)).toBe(true);
     // runner_app never gets the nonce, test sources, or harness paths.
@@ -200,12 +200,11 @@ describe('runJudge', () => {
       expect(JSON.stringify(c)).not.toContain('assert.strictEqual');
       expect(JSON.stringify(c)).not.toContain(JUDGE_PATHS.harness);
     }
-    expect(f.calls.filter((c) => c.op === 'spawn').map((c) => [c.user, ...c.cmd!.slice(0, 3)])).toEqual([
+    const pair = [
       [`${RUNNER_USER.uid}:${RUNNER_USER.gid}`, 'node', '--disable-sigusr1', `${JUDGE_PATHS.runtime}/worker.js`],
       [`${HARNESS_USER.uid}:${HARNESS_USER.gid}`, 'node', '--disable-sigusr1', `${JUDGE_PATHS.runtime}/harness.js`],
-      [`${RUNNER_USER.uid}:${RUNNER_USER.gid}`, 'node', '--disable-sigusr1', `${JUDGE_PATHS.runtime}/worker.js`],
-      [`${HARNESS_USER.uid}:${HARNESS_USER.gid}`, 'node', '--disable-sigusr1', `${JUDGE_PATHS.runtime}/harness.js`],
-    ]);
+    ];
+    expect(f.calls.filter((c) => c.op === 'spawn').map((c) => [c.user, ...c.cmd!.slice(0, 3)])).toEqual([...pair, ...pair, ...pair, ...pair]);
     expect(f.calls.at(-1)!.op).toBe('destroy');
   });
 
@@ -252,7 +251,7 @@ describe('runJudge', () => {
       .filter((c) => ['run', 'spawn', 'copyInTar'].includes(c.op))
       .map((c) => (c.op === 'copyInTar' ? 'tar' : c.user === '0:0' ? c.cmd![2]! : c.op === 'spawn' ? 'spawn' : c.cmd!.join(' ').includes('find /workspace') ? 'wipe' : 'other'));
     const spawns = seq.flatMap((s, i) => (s === 'spawn' && seq[i - 1] !== 'spawn' ? [i] : []));
-    expect(spawns).toHaveLength(2);
+    expect(spawns).toHaveLength(4);
     for (const i of spawns) expect(seq.slice(i - 5, i)).toEqual(['wipe', 'wipe', 'tar', 'verify-workspace', 'tar']);
   });
 
@@ -275,7 +274,7 @@ describe('runJudge', () => {
 
   it('Defect Q: a hidden test that rests on an exit code makes the run could_not_check, whatever else passes', async () => {
     const fx = fixture();
-    const body = "module.exports = async ({ exec, assert }) => { const r = await exec(['node', '-e', '0']); const ok = r.code === 0; assert.ok(ok && typeof r.stdout === 'string'); };\n";
+    const body = "module.exports = async ({ exec, assert }) => { const r = await exec(['node', 'src/add.js']); const ok = r.code === 0; assert.ok(ok && typeof r.stdout === 'string'); };\n";
     const r = commitApprovedHiddenTests({ store: fx.store, taskId: 't-q', drafts: [hidden('h1'), hidden('h2', body)], decision: { action: 'approve' } });
     if (r.status !== 'committed') throw new Error('fixture');
     const suite = loadApprovedSuite(fx.store, 't-q');
@@ -371,6 +370,103 @@ describe('runJudge', () => {
 });
 
 // ------------------------------------------------------------------ out-of-process split (PR #5 slice 2)
+// PR #5, defect W: every passing hidden test runs once more against an empty workspace; one that passes there too
+// proves nothing about the patch.
+describe('empty-workspace control and replay reasons', () => {
+  const CLI = patch("module.exports = (a, b) => a + b; if (require.main === module) console.log(5);");
+  const withTest = (body: string) => {
+    const fx = fixture({ checks: false });
+    const r = commitApprovedHiddenTests({ store: fx.store, taskId: 't-w', drafts: [hidden('h1'), hidden('h2', `module.exports = async ({ call, exec, assert }) => { ${body} };\n`)], decision: { action: 'approve' } });
+    if (r.status !== 'committed') throw new Error('fixture');
+    return { ...fx, suite: loadApprovedSuite(fx.store, 't-w') };
+  };
+  const RUN = "const r = await exec(['node', 'src/add.js']);";
+
+  it.each([
+    "assert.notStrictEqual(r.stdout + r.stderr, '');",
+    'assert.doesNotMatch(r.stdout, /ZZZ/);',
+  ])('a vacuous output assertion is could_not_check beside a vouching test: %s', async (line) => {
+    const out = await judge(withTest(`${RUN} ${line}`), fakeJudge(), CLI);
+    expect(out.verdict, out.reason).toBe('could_not_check');
+    expect(out.reason).toMatch(/empty workspace/i);
+  });
+
+  it('control: an honest output assertion passes, and the empty run holds no submitted file', async () => {
+    const f = fakeJudge();
+    const seen: string[][] = [];
+    const real = f.driver.spawnExec.bind(f.driver);
+    f.driver.spawnExec = (h, cmd, o) => {
+      if (cmd.some((a) => a.endsWith('worker.js'))) seen.push(existsSync(join(f.root, 'workspace')) ? readdirSync(join(f.root, 'workspace')) : ['missing']);
+      return real(h, cmd, o);
+    };
+    const out = await judge(withTest(`${RUN} assert.strictEqual(r.stdout, '5\\n');`), f, CLI);
+    expect(out.verdict, `${out.reason} ${JSON.stringify(out.logs)}`).toBe('pass');
+    expect(out.replays.filter((n) => n.ended === 'timeout')).toEqual([]);
+    expect(seen.filter((x) => x.length === 0)).toHaveLength(2); // one empty run for each of the two tests
+    expect(f.calls.filter((c) => c.op === 'run' && c.cmd!.slice(2).join(' ') === 'verify-workspace empty')).toHaveLength(2);
+  });
+
+  it('a wrong patch still fails: the control runs only for a test that passed', async () => {
+    const f = fakeJudge();
+    const out = await judge(withTest(`${RUN} assert.strictEqual(r.stdout, '6\\n');`), f, CLI);
+    expect(out.verdict).toBe('fail');
+    expect(f.calls.filter((c) => c.op === 'run' && c.cmd!.slice(2).join(' ') === 'verify-workspace empty')).toHaveLength(1);
+  });
+
+  it('the guard refuses an empty run whose workspace holds anything', async () => {
+    const f = fakeJudge();
+    const real = f.driver.copyInTar.bind(f.driver);
+    let empty = false;
+    f.driver.copyInTar = async (h, tar, dest) => {
+      await real(h, tar, dest);
+      const names = parseTar(tar).map((e) => e.path.replace(/\/$/, ''));
+      empty = names.length === 2 && names.includes('workspace');
+      if (empty) writeFileSync(join(f.root, 'workspace', 'left.js'), '1');
+    };
+    const out = await judge(withTest(`${RUN} assert.strictEqual(r.stdout, '5\\n');`), f, CLI);
+    expect(out.verdict, out.reason).toBe('could_not_check');
+    expect(out.reason).toMatch(/verify-workspace/);
+    expect(out.replays).toMatchObject([{ id: 'h1', run: 'empty_workspace', ended: 'fault' }]);
+  });
+
+  it.each([
+    ['empty_workspace', null, "if (r.stderr !== '') await new Promise(() => setInterval(() => {}, 1000));"],
+    ['replay', 0, "if (r.stdout === '' && r.stderr === '') await new Promise(() => setInterval(() => {}, 1000));"],
+  ] as [string, number | null, string][])('a %s run that does not finish is recorded as a timeout with its time', async (run, exec, hang) => {
+    const out = await judge(withTest(`${RUN} ${hang} assert.strictEqual(r.stdout, '5\\n');`), fakeJudge(), CLI, { testTimeoutMs: 6000 });
+    expect(out.verdict, out.reason).toBe('could_not_check');
+    const note = out.replays.find((n) => n.ended === 'timeout')!;
+    expect(note, JSON.stringify(out.replays)).toMatchObject({ id: 'h2', run, exec, limitMs: 6000 });
+    expect(note.elapsedMs).toBeGreaterThanOrEqual(6000);
+    expect(out.reason).toMatch(new RegExp(`h2.*timeout after ${note.elapsedMs} ms`));
+  }, 60_000);
+
+  it('a command that faults in the empty run decides nothing: recorded as a fault, and could_not_check', async () => {
+    const f = fakeJudge(undefined, {
+      command: async (_c, marker) =>
+        existsSync(join(f.root, 'workspace', 'src', 'add.js'))
+          ? { exitCode: 0, stdout: '5\n', stderr: `${marker}\n`, timedOut: false }
+          : { exitCode: null, stdout: '', stderr: `${marker}\n`, timedOut: true },
+    });
+    const out = await judge(withTest(`${RUN} assert.strictEqual(r.stdout, '5\\n');`), f, CLI);
+    expect(out.verdict, out.reason).toBe('could_not_check');
+    expect(out.replays).toContainEqual(expect.objectContaining({ id: 'h2', run: 'empty_workspace', ended: 'timeout', detail: expect.stringMatching(/command node src\/add\.js: timed out/) }));
+  });
+
+  it('in the empty run an exit code of 126, 127, or a signal is an answer: the repository is simply not there', async () => {
+    for (const code of [126, 127, 134]) {
+      const f = fakeJudge(undefined, {
+        command: async (_c, marker) => {
+          const there = existsSync(join(f.root, 'workspace', 'src', 'add.js'));
+          return { exitCode: there ? 0 : code, stdout: there ? '5\n' : '', stderr: `${marker}\n`, timedOut: false };
+        },
+      });
+      const out = await judge(withTest(`${RUN} assert.strictEqual(r.stdout, '5\\n');`), f, CLI);
+      expect(out.verdict, `${code} ${out.reason} ${JSON.stringify(out.replays)}`).toBe('pass');
+    }
+  });
+});
+
 describe('commands run by the host under their own uid', () => {
   /** `unscreened`: build the suite directly, as if approved before a draft rule existed. */
   const withTest = (line: string, unscreened = false) => {
@@ -391,7 +487,7 @@ describe('commands run by the host under their own uid', () => {
   it('uses a third uid that shares only the workspace group, with the same cwd, temp dir, stdin, and limits as before', async () => {
     expect(COMMAND_USER).toMatchObject({ uid: 10003, gid: RUNNER_USER.gid });
     const f = fakeJudge();
-    const out = await judge(withTest(OUT), f, FIX);
+    const out = await judge(withTest(`${OUT} ${ONE_CALL}`, true), f, FIX);
     expect(out.verdict, `${out.reason} ${JSON.stringify(out.logs)}`).toBe('pass');
     const c = f.calls.find((x) => x.user === COMMAND && x.cmd!.includes('-e'))!;
     expect(c.opts).toMatchObject({ workdir: '/workspace', tmpdir: '/tmp', input: 'x', keepOnTimeout: true, maxOutputBytes: 16 * 1024 * 1024 });
