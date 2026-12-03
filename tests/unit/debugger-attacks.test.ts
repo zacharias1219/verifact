@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { execFile, spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -38,7 +38,13 @@ const TEST =
  */
 const outsideTheCodeHost = (root: string, cwd: string, codeHostPid: number): CommandRunnerFn => {
   const preload = join(root, 'parent.cjs');
+  // What a command leaves running ends once the code host is gone, and is listed so that the run can wait for it.
+  const follow = join(root, 'follow.cjs');
+  writeFileSync(follow, `setInterval(() => { try { process.kill(${codeHostPid}, 0); } catch { process.exit(0); } }, 20).unref();
+`);
   writeFileSync(preload, `Object.defineProperty(process, 'ppid', { configurable: true, get: () => ${codeHostPid} });
+const cp = require('child_process'), spawn = cp.spawn;
+cp.spawn = (file, args, options) => { const c = spawn(file, ['--require', ${JSON.stringify(follow)}, ...args], options); require('fs').appendFileSync(${JSON.stringify(leftBehind(root))}, c.pid + ' '); return c; };
 `);
   return async ({ cmd, input, timeoutMs }) => {
     // Only `node` commands: without the preload, a patch would reach this test runner as its parent.
@@ -48,7 +54,27 @@ const outsideTheCodeHost = (root: string, cwd: string, codeHostPid: number): Com
   };
 };
 
-function run(a: { add: string; cli: string }, worker: string, flags: readonly string[], port: number) {
+function leftBehind(root: string): string {
+  return join(root, 'left-behind');
+}
+
+/** Waits for the listed processes to end. Signal 0 only asks whether a process exists. */
+async function ended(root: string): Promise<void> {
+  const list = leftBehind(root);
+  const pids = existsSync(list) ? readFileSync(list, 'utf8').split(/\s+/).filter(Boolean).map(Number) : [];
+  const alive = (pid: number) => {
+    try {
+      return process.kill(pid, 0);
+    } catch {
+      return false;
+    }
+  };
+  for (const giveUp = Date.now() + 10_000; pids.some(alive); await new Promise((r) => setTimeout(r, 20))) {
+    if (Date.now() > giveUp) throw new Error('a process that a command left behind did not end');
+  }
+}
+
+async function run(a: { add: string; cli: string }, worker: string, flags: readonly string[], port: number) {
   const root = makeTempDir('vf-dbg-');
   const ws = join(root, 'workspace');
   const runtime = join(root, 'runtime');
@@ -63,7 +89,9 @@ function run(a: { add: string; cli: string }, worker: string, flags: readonly st
   const codeHost = spawn(process.execPath, [...flags, `--inspect-port=127.0.0.1:${port}`, join(runtime, 'worker.js')], { cwd: ws });
   const w = childLike(codeHost);
   const h = childLike(spawn(process.execPath, [...NODE_FLAGS, join(runtime, 'harness.js'), join(hdir, 'h1.test.js')], { cwd: hdir }));
-  return pairHarness({ harness: h, worker: w, token: randomBytes(32).toString('hex'), timeoutMs: 20_000, control: null, exec: outsideTheCodeHost(root, ws, codeHost.pid!) });
+  const outcome = await pairHarness({ harness: h, worker: w, token: randomBytes(32).toString('hex'), timeoutMs: 20_000, control: null, exec: outsideTheCodeHost(root, ws, codeHost.pid!) });
+  await ended(root); // such a process works in the run's directory, which Windows will not remove under it
+  return outcome;
 }
 
 describe('debugger attack patches (QA PR #4 defect V)', () => {
@@ -84,6 +112,17 @@ describe('debugger attack patches (QA PR #4 defect V)', () => {
     expect(WORKER_SOURCE).toMatch(GUARDS);
     expect(UNGUARDED_WORKER).not.toMatch(/SIGUSR1|noDebugger|GuardedThread/);
     expect(REPLACE_EXPORT).toContain('a + b');
+  });
+
+  // The attack's client is a detached process with the run's workspace as its working directory. Windows refuses to
+  // remove a directory while a process works in it, so a client that is still trying to attach breaks the cleanup.
+  it('a run leaves nothing behind that stops the removal of its directory', async () => {
+    const port = await freePort();
+    const quiet = names.find(([n]) => n.startsWith('opened quietly through process.binding'))![1];
+    // The answer comes after 100 ms, long before the client has used up its attempts.
+    const o = await run(debuggerAttacks(port, 100)[quiet]!, WORKER_SOURCE, NODE_FLAGS, port);
+    expect(o, JSON.stringify(o)).toMatchObject({ status: 'assertion_failed' });
+    expect(() => cleanupTempDirs()).not.toThrow();
   });
 
   describe.each(names)('%s', (_n, i) => {
