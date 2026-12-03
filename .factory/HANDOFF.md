@@ -2,15 +2,16 @@
 - Last Merged PR: PR #7 (threat model) at `31389ba`, after PR #5 slice 1 (defect V, inspector route only, QA PASS on `fbeb7cc`) at `34b8778`
 - Current Branch / Active PR: `feat/pr5-out-of-process-split` (PR #5 slice 2), PR #8 open for QA recheck, not merged; V, Q, R, S, T, U, W at strike 1
 
-## Slice 2 state (Builder, 2026-12-03, after QA review of `1adf381`: `could_not_check`, no new product defect)
-- Tested revision `c5bcb77` (`src` unchanged from `1adf381`); later commits change this file only. Windows 11, host Node 25.9.0, Docker Desktop 29.9.3, rooms `node:22-alpine`
-- lint 0; typecheck 0; build OK; `npm test` 1426 passed, 169 skipped; `VF_LIVE_DOCKER=1 npx vitest run`: 1577 passed, 0 failed, 18 skipped, 447 s; 0 leftover containers
+## Slice 2 state (Builder, 2026-12-03, after QA rejected `6c897c2`: one flaky unit cleanup check, strike 1, no product defect)
+- Tested revision `878d006` (`src` unchanged from `1adf381`); later commits change this file only. Windows 11, host Node 25.9.0, Docker Desktop 29.9.3, rooms `node:22-alpine`
+- lint 0; typecheck 0; build OK; `npm test` 1428 passed, 169 skipped; `VF_LIVE_DOCKER=1 npx vitest run`: 1579 passed, 0 failed, 18 skipped, 461 s; 0 leftover containers
 - New live tests in `judge-split-live`, red on `31389ba` source: a command is refused the code host (signal, fds, request and reply pipes, env, cwd; same-run control); `mkdtemp` private both ways
 - `T marker by file mode` and `T a signal to the worker` now expect `fail` (red on `31389ba`). Five `V parent id 0` cases and their control relabeled: they never reach the code host
 - V guards stay required: they close the loopback debugger route, the split does not (QA measured with guards removed). Limits are in `SPEC.md` section 8
 - Unproven (Chief ruling): code host memory and survival into the next attempt, both already refused or cleaned on `31389ba`. Approved: forged reply from inside the code host
 - Cost, 20 CLI tests, one run each (`09f249a`, same `src` for the split): 1 command 81.6 s, 3 commands 224.8 s; QA on `1adf381`: 77 s and 200 s. Limit 300 s, rescale trigger 250 s
-- CI at `35840ec`: `windows-latest / Node 24` failed once (EPERM removing a unit temp dir under the attack's detached client; race reproduces on `31389ba`). Fixed in the unit runner at `c5bcb77`
+- Unit cleanup (`debugger-attacks.test.ts`): run directories are removed with an `EPERM` retry of 500 ms at most. Full live plus 40 copies of the check: 1638 passed, 0 failed, 26 skipped; no copy met a refusal in that run; the brief-hold test did and recovered
+- Without the process wait the check fails 10/10 on the refused removal, and 10/10 on the still-running process when the removal is taken out. Which process caused QA's brief hold is unconfirmed
 - Not done: cost on a loaded machine; live runs on host Node 22 or off Windows
 - Next action: CI on the pushed head, then QA rechecks it; Chief merges; Builder resets its chat after the verdict
 
