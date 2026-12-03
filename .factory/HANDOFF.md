@@ -2,19 +2,19 @@
 - Last Merged PR: PR #7 (threat model) at `31389ba`, after PR #5 slice 1 (defect V, inspector route only, QA PASS on `fbeb7cc`) at `34b8778`
 - Current Branch / Active PR: `feat/pr5-out-of-process-split` (PR #5 slice 2), PR #8 open for QA recheck, not merged; V, Q, R, S, T, U, W at strike 1
 
-## Slice 2 state (Builder, 2026-12-03, after QA rejected `6c897c2`: one flaky unit cleanup check, strike 1, no product defect)
-- Tested revision `ec4de10` (`src` unchanged from `1adf381`); later commits change `.factory/` only. Windows 11, host Node 25.9.0, Docker Desktop 29.9.3, rooms `node:22-alpine`
-- lint 0; typecheck 0; build OK; `npm test` 1428 passed, 169 skipped on host Node 25.9.0 and 22.23.5; clean full live: 1579 passed, 0 failed, 18 skipped, 952 s (laptop on battery, under 1 GB free); 0 leftover containers
+## Slice 2 state (Builder, 2026-12-03, after QA rejected `445bfbd`: one loaded copy of the cleanup check, strike 2, test code only, no product defect)
+- Tested revision `009b29e` (`src` unchanged from `1adf381`); later commits change `.factory/` only. Windows 11, host Node 25.9.0, Docker Desktop 29.9.3, rooms `node:22-alpine`
+- lint 0; typecheck 0; build OK; `npm test` 1429 passed, 169 skipped on host Node 25.9.0 and 22.23.5; clean full live: 1580 passed, 0 failed, 18 skipped, 446 s (mains power); 0 leftover containers and networks
 - New live tests in `judge-split-live`, red on `31389ba` source: a command is refused the code host (signal, fds, request and reply pipes, env, cwd; same-run control); `mkdtemp` private both ways
 - `T marker by file mode` and `T a signal to the worker` now expect `fail` (red on `31389ba`). Five `V parent id 0` cases and their control relabeled: they never reach the code host
 - V guards stay required: they close the loopback debugger route, the split does not (QA measured with guards removed). Limits are in `SPEC.md` section 8
 - Unproven (Chief ruling): code host memory and survival into the next attempt, both already refused or cleaned on `31389ba`. Approved: forged reply from inside the code host
 - Cost, 20 CLI tests, one run each (`09f249a`, same `src` for the split): 1 command 81.6 s, 3 commands 224.8 s; QA on `1adf381`: 77 s and 200 s. Limit 300 s, rescale trigger 250 s
-- Unit cleanup (`debugger-attacks.test.ts`): run directories are removed with a retry of 500 ms at most on `EPERM` (Node 24, 25) and `EBUSY` (Node 22; CI at `23620bf` failed on it). Full live plus 40 copies of the check: 1678 passed, 0 failed; 2 copies met a refusal (6 and 10 ms) and passed
-- Without the process wait the check fails 10/10 on the refused removal, and 10/10 on the still-running process when the removal is taken out, on Node 22 and 25. Which process holds a directory for that moment is unconfirmed
-- ONE LIVE FAILURE, unexplained: first clean full live run on `ec4de10`, 1578 passed, 1 failed: `control: CLI tests that check output ...`, a correct patch got `could_not_check` (a replay did not finish). Not seen in 40 recorded copies under full load or the 2 later full runs
+- Unit cleanup (`debugger-attacks.test.ts`): a run waits for the code host and harness to close, then for what a command left; run directories are removed with a retry of 5 s at most on `EPERM` (Node 24, 25) and `EBUSY` (Node 22). Full live plus 120 copies of the check: 1760 passed, 0 failed; 4 copies met a refusal (3 to 6 ms) and passed on the next try
+- Without the process wait the check fails 10/10 on the still-running process, with or without the removal assertion, on Node 22 and 25; without the code host wait its new check fails. Which process holds a directory is unconfirmed, and the loaded run above never needed more than the first retry
+- Tracked as a follow-up (Chief ruling), not a PR #8 blocker: on `ec4de10` one correct CLI patch got `could_not_check` once (a replay did not finish; cause unconfirmed). Not seen in QA's 3 live runs on `445bfbd` or the 2 on `009b29e`. QA also saw an unchanged record-tampering test (`pr1-holdout`) pass its 30 s limit once under load
 - Not done: cost on a loaded machine; full live runs on host Node 22 or off Windows
-- Next action: CI on the pushed head, then QA rechecks it; Chief rules on the unexplained live failure and merges; Builder resets its chat after the verdict
+- Next action: CI on the pushed head, then QA rechecks it (a third strike stops the loop); Chief merges; Builder resets its chat after the verdict
 
 ## Delivered in PR #4
 - Examiner (AC-4): pre-copy-gated snapshot + task only; mock and Claude Code adapters; `screenDrafts` rejects single bad drafts with a reason (never the whole set, except duplicate ids or filenames); reviewer `warnings` and `rejected`; a suite with no positive assertion is refused; approval commits everything approved or nothing; write-once tamper-checked suite v2. Hidden tests are harness modules `module.exports = async ({ call, get, exec, assert }) => {...}`.
