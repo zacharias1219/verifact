@@ -55,6 +55,7 @@ Located outside the repository at `%LOCALAPPDATA%\VeriFact\projects\<repo-id>\` 
   - Zero bind mounts (`-v` is forbidden).
   - Security flags: `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--pids-limit=256`, `--memory=2g`, no `SSH_AUTH_SOCK`, clean `--env` whitelist.
   - **Judge Room:** `--network=none`, two Linux users inside the image (`root` owning `/verifact-judge/hidden` with mode `0700`, and unprivileged `runner_app` owning `/workspace`). A root wrapper executes visible checks and hidden tests, validates the expected test count, and writes a signed nonce + JSON summary to `/verifact-judge/verdict.json`.
+  - **Process separation (PR #5 slice 2):** the host broker (`pairHarness`) ends the harness protocol. Loaded code runs in a code host (`runner_app`, 10001), each hidden-test command is its own `docker exec` (`command_app`, 10003, group 10001), and the harness is `judge_harness` (10002). Details and limits are in `SPEC.md` sections 3 and 8.
   - **Builder & Examiner Rooms:** Attached only to an isolated internal bridge or host-gateway routed solely through the Host Credential Proxy (`HTTP_PROXY` / `ANTHROPIC_BASE_URL` pointing to `host.docker.internal:<ephemeral-port>` with a per-run session token).
 - **`SbxDriver` (Optional Adapter - Option B):**
   - Implements the same 5 methods over `sbx` CLI (`sbx cp`, no host folder mount, SSH forwarding off, shared skills off, global Locked Down network policy snapshot and restore in a `try/finally` + signal handler).
