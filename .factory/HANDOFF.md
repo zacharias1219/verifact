@@ -1,6 +1,7 @@
 # Rolling Handoff - verifact
 - Last Merged PR: PR #8 (out-of-process split) squash-merged into `main` at `80eedb9` (2026-12-04, QA PASS on `240db8c`).
 - Current Branch: `feat/pr5-evidence-empty-workspace` off `80eedb9` (PR #5 slice 3, pilot PR 2 of 2). Built, independent QA owed. Not merged.
+- Active PR: #9. CI result for the head is on the PR checks. First run (`df166c4`): Windows Node 22/24 passed, both macOS jobs never got a GitHub runner.
 - Verified revision (`src` and tests): `35426e1`. Later commits on the branch change `.factory/` only.
 
 ## Changed
