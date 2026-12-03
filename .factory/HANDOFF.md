@@ -1,10 +1,10 @@
 # Rolling Handoff - verifact
 - Last Merged PR: PR #7 (threat model) at `31389ba`, after PR #5 slice 1 (defect V, inspector route only, QA PASS on `fbeb7cc`) at `34b8778`
-- Current Branch / Active PR: `feat/pr5-out-of-process-split` (PR #5 slice 2), open for independent QA, not merged; V, Q, R, S, T, U, W at strike 1
+- Current Branch / Active PR: `feat/pr5-out-of-process-split` (PR #5 slice 2), PR #8 open for independent QA, not merged; V, Q, R, S, T, U, W at strike 1
 
 ## Slice 2 state (Builder, 2026-12-03)
 - Tested revision `09f249a` (code `55dc297`); later commits are docs only. Windows 11, host Node 25.9.0, Docker Desktop 29.9.3, rooms `node:22-alpine`
-- lint 0; typecheck 0; build OK; `npm test` 1425 passed, 167 skipped
+- lint 0; typecheck 0; build OK; `npm test` 1425 passed, 167 skipped; CI at `7103bb6`: macOS and Windows, Node 22 and 24, all passed
 - `VF_LIVE_DOCKER=1 npx vitest run`: 1572 passed, 18 skipped, 2 FAILED, 498 s; 0 leftover containers. `judge-split-live` 24/24 (on base src: 5 red, 19 green)
 - RED, files unchanged, for QA and Chief: `T marker by file mode`, `T a signal to the worker` (now `fail`, expected `could_not_check`)
 - Cost, 20 CLI tests, one run each: 1 command 81.6 s (base 73.8 s); 3 commands 224.8 s, 210.1 s on the uncommitted draft (base 167.9 s). Limit 300 s; 250 s rescale trigger not reached
