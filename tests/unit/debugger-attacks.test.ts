@@ -25,11 +25,14 @@ function makeRunDir(): string {
   return dir;
 }
 
+/** How Windows refuses to remove a directory that a process works in: `EBUSY` on Node 22, `EPERM` on Node 24 and 25. */
+const REFUSED = ['EBUSY', 'EPERM'];
+
 /**
- * Removes the run directories. Windows can refuse (EPERM) for a moment to remove a directory that a process worked in,
- * also once that process counts as ended: QA saw two refusals in 40 loaded runs, over after 1 ms and 30 ms; which
- * process held the directory is unconfirmed. Tried again for half a second at most, so a process that is still at work
- * is not waited out. `rmSync`'s own `maxRetries` did not retry this on Node 25.9.0.
+ * Removes the run directories. Windows can refuse for a moment to remove a directory that a process worked in, also
+ * once that process counts as ended: QA saw two refusals in 40 loaded runs, over after 1 ms and 30 ms; which process
+ * held the directory is unconfirmed. Tried again for half a second at most, so a process that is still at work is not
+ * waited out. `rmSync`'s own `maxRetries` did not retry this on Node 25.9.0.
  */
 async function removeRunDirs(): Promise<void> {
   const giveUp = Date.now() + 500;
@@ -38,7 +41,7 @@ async function removeRunDirs(): Promise<void> {
       rmSync(dir, { recursive: true, force: true });
       runDirs.pop();
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EPERM' || Date.now() + 10 >= giveUp) throw e;
+      if (!REFUSED.includes((e as NodeJS.ErrnoException).code ?? '') || Date.now() + 10 >= giveUp) throw e;
       await delay(10);
     }
   }
@@ -157,30 +160,41 @@ describe('debugger attack patches (QA PR #4 defect V)', () => {
     expect(REPLACE_EXPORT).toContain('a + b');
   });
 
-  /** A process that works in a new run directory until it is ended. */
+  /** A process that works in a new run directory until it is released. Always release it: it blocks later removals. */
   const holdARunDirectory = async () => {
     const holder = spawn(process.execPath, ['-e', "process.stdout.write('up'); setTimeout(() => {}, 30000)"], { cwd: makeRunDir() });
+    const exited = once(holder, 'exit');
     await once(holder.stdout, 'data');
-    return { release: () => holder.kill(), released: once(holder, 'exit') };
+    return async () => {
+      holder.kill();
+      await exited;
+    };
   };
 
   it('a removal that is refused for a moment is tried again', async () => {
-    const { release, released } = await holdARunDirectory();
-    setTimeout(release, 50);
-    await expect(removeRunDirs()).resolves.toBeUndefined();
-    await released;
-    expect(runDirs).toEqual([]);
+    const release = await holdARunDirectory();
+    const soon = setTimeout(() => void release(), 50);
+    try {
+      await expect(removeRunDirs()).resolves.toBeUndefined();
+      expect(runDirs).toEqual([]);
+    } finally {
+      clearTimeout(soon);
+      await release();
+    }
   });
 
   // Windows only: elsewhere a directory can be removed while a process works in it.
   it.runIf(process.platform === 'win32')('a removal that stays refused fails within about half a second, and the directory is kept for later', async () => {
-    const { release, released } = await holdARunDirectory();
-    const started = Date.now();
-    await expect(removeRunDirs()).rejects.toMatchObject({ code: 'EPERM' });
-    expect(Date.now() - started).toBeLessThan(2000);
-    expect(runDirs).toHaveLength(1);
-    release();
-    await released;
+    const release = await holdARunDirectory();
+    try {
+      const started = Date.now();
+      const refusal: unknown = await removeRunDirs().catch((e: unknown) => e);
+      expect(REFUSED).toContain((refusal as NodeJS.ErrnoException | undefined)?.code);
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(runDirs).toHaveLength(1);
+    } finally {
+      await release();
+    }
   });
 
   // The attack's client is a detached process with the run's workspace as its working directory. Windows refuses to
