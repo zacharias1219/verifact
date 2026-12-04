@@ -1,5 +1,4 @@
-import { cpSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { cpSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AgentAdapter } from '../agents/types.js';
 import { runBuilderAttempt } from '../builder/builder-room.js';
@@ -32,12 +31,13 @@ import type { RiskResult } from '../risk/risk-classifier.js';
 import { prepareStartingSnapshot } from '../scanner/precopy-gate.js';
 import type { HostStorePaths } from '../store/host-store.js';
 import type { CommandRunner } from '../util/exec.js';
+import { makeScratchDir, removeScratchDir } from '../util/scratch.js';
 import { oneLine } from '../util/terminal.js';
 import { reviewHiddenTests, reviewHighRisk } from './approval.js';
 import type { Ask } from './approval.js';
 import { builderPrompt } from './prompt.js';
 
-export type TaskProxy = Pick<CredentialProxy, 'port' | 'issueToken' | 'revokeToken' | 'spentUsd' | 'capExceeded' | 'usage' | 'close'>;
+export type TaskProxy = Pick<CredentialProxy, 'port' | 'issueToken' | 'revokeToken' | 'spentUsd' | 'capExceeded' | 'unmetered' | 'usage' | 'close'>;
 
 export interface RunTaskDeps {
   taskId: string;
@@ -94,7 +94,7 @@ export async function runTask(deps: RunTaskDeps, task: string): Promise<TaskResu
   const commit = head.stdout.trim();
   if (head.code !== 0 || commit === '') throw new VfError('the repository has no commit yet: VeriFact verifies committed work');
 
-  const stage = mkdtempSync(join(tmpdir(), 'vf-run-'));
+  const stage = makeScratchDir('vf-run-');
   try {
     const checks = snapshotVisibleChecks(deps.store.dirs.checks, join(stage, 'checks'));
     await reviewPendingChecks(deps);
@@ -113,7 +113,7 @@ export async function runTask(deps: RunTaskDeps, task: string): Promise<TaskResu
     }
     return finish(deps, task, commit, created, checks, run);
   } finally {
-    rmSync(stage, { recursive: true, force: true });
+    removeScratchDir(stage);
   }
 }
 
@@ -144,7 +144,17 @@ async function pipeline(
   const proxy = await deps.startProxy();
   run.proxy = proxy;
   const overCap = () => proxy.capExceeded || proxy.spentUsd >= policy.spendCapUsd;
-  const capReason = () => `spend cap $${policy.spendCapUsd} reached (or a model call could not be metered): no further model call`;
+  /** Why no further model call is made: the cap itself, or a call whose cost is unknown (never reported as the cap). */
+  const capReason = () =>
+    proxy.spentUsd >= policy.spendCapUsd || proxy.unmetered === null
+      ? `spend cap $${policy.spendCapUsd} reached: no further model call`
+      : `a model call could not be metered (${proxy.unmetered}), so the spend is unknown and no further model call is made (metered so far $${proxy.spentUsd.toFixed(4)} of the $${policy.spendCapUsd} cap)`;
+  /** What ended the previous attempt when it produced no candidate to judge. */
+  const unfinished = () => {
+    const last = run.attempts.at(-1);
+    if (last?.outcome !== 'builder_timeout' && last?.outcome !== 'builder_failed') return '';
+    return `Builder attempt ${last.n} ${last.outcome === 'builder_timeout' ? 'timed out' : 'failed'}: ${last.detail}; `;
+  };
   if (overCap()) {
     run.stopped = capReason();
     return;
@@ -186,7 +196,7 @@ async function pipeline(
   const approved = new Set<string>();
   for (let n = 1; n <= policy.maxAttempts; n++) {
     if (overCap()) {
-      run.stopped = capReason();
+      run.stopped = `${unfinished()}${capReason()}`;
       return;
     }
     const began = Date.now();
@@ -277,7 +287,7 @@ async function pipeline(
       throw e;
     }
   }
-  run.stopped = `no passing patch after ${policy.maxAttempts} attempts`;
+  run.stopped = `${unfinished()}no passing patch after ${policy.maxAttempts} attempts`;
 }
 
 /** The verdict is about the last candidate patch: a Judge result for it, or `could_not_check` when it never got one. */
@@ -348,7 +358,8 @@ function finish(deps: RunTaskDeps, task: string, commit: string, created: Date, 
       requests: proxy?.usage.requests ?? 0,
       inputTokens: proxy?.usage.inputTokens ?? 0,
       outputTokens: proxy?.usage.outputTokens ?? 0,
-      capReached: proxy ? proxy.capExceeded || proxy.spentUsd >= policy.spendCapUsd : false,
+      capReached: proxy ? proxy.spentUsd >= policy.spendCapUsd : false,
+      unmetered: proxy?.unmetered ?? null,
     },
     isolation,
     checked,

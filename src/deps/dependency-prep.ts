@@ -1,6 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { canonicalize } from '../crypto/canonical-json.js';
@@ -10,6 +9,7 @@ import { PREP_IMAGES } from '../rooms/images.js';
 import { assertSafeRoomPath } from '../rooms/transfer.js';
 import type { RoomDriver, RoomHandle } from '../rooms/types.js';
 import type { HostStorePaths } from '../store/host-store.js';
+import { makeScratchDir, removeScratchDir } from '../util/scratch.js';
 import { packTar, unpackTar } from '../util/tar.js';
 
 export type Ecosystem = 'node' | 'python';
@@ -172,7 +172,7 @@ export async function prepareDependencies(o: {
 }
 
 async function buildBundle(o: { snapshotDir: string; store: HostStorePaths; driver: RoomDriver; proxy: PrepProxy; timeoutMs: number }, p: DepPlan): Promise<CacheEntry> {
-  const stage = mkdtempSync(join(tmpdir(), 'vf-prep-'));
+  const stage = makeScratchDir('vf-prep-');
   try {
     const inDir = join(stage, 'in');
     mkdirSync(inDir);
@@ -203,7 +203,7 @@ async function buildBundle(o: { snapshotDir: string; store: HostStorePaths; driv
     writeFileSync(`${archive}.sha256`, `${digest}\n`, { mode: 0o600 });
     return { ecosystem: p.ecosystem, key: p.key, archive, sha256: digest };
   } finally {
-    rmSync(stage, { recursive: true, force: true });
+    removeScratchDir(stage);
   }
 }
 
@@ -222,7 +222,7 @@ export async function injectPreparedDependencies(o: {
   const sidecar = existsSync(`${o.entry.archive}.sha256`) ? readFileSync(`${o.entry.archive}.sha256`, 'utf8').trim() : '';
   const actual = sha256(gz);
   if (actual !== o.entry.sha256 || sidecar !== o.entry.sha256) throw new VfError(`dependency bundle ${o.entry.key} is tampered: archive digest mismatch`);
-  const stage = mkdtempSync(join(tmpdir(), 'vf-inject-'));
+  const stage = makeScratchDir('vf-inject-');
   try {
     const out = join(stage, 'bundle');
     unpackTar(gunzipSync(gz), out);
@@ -234,7 +234,7 @@ export async function injectPreparedDependencies(o: {
     await o.driver.copyIn(o.handle, join(out, BUNDLE_DIR.python), PYTHON_PATH);
     return { pythonPath: PYTHON_PATH };
   } finally {
-    rmSync(stage, { recursive: true, force: true });
+    removeScratchDir(stage);
   }
 }
 

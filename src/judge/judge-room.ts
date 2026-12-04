@@ -1,6 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { cpSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { cpSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { injectPreparedDependencies } from '../deps/dependency-prep.js';
 import type { CacheEntry } from '../deps/dependency-prep.js';
@@ -11,6 +10,7 @@ import { PREP_IMAGES } from '../rooms/images.js';
 import { assertSafeHostSource } from '../rooms/transfer.js';
 import type { RoomDriver, RoomExecResult, RoomHandle } from '../rooms/types.js';
 import type { CommandRunner } from '../util/exec.js';
+import { makeScratchDir, removeScratchDir } from '../util/scratch.js';
 import { buildTar } from '../util/tar.js';
 import type { TarInput } from '../util/tar.js';
 import { HARNESS_SOURCE, NODE_FLAGS, TEST_FAILURES, WORKER_SOURCE, pairHarness, restsOnExitCodes } from './harness-runtime.js';
@@ -269,7 +269,7 @@ export async function runJudge(o: {
   }
   if (expectedVisible + expectedHidden === 0) return cnc('no visible or hidden checks configured');
 
-  const stage = mkdtempSync(join(tmpdir(), 'vf-judge-'));
+  const stage = makeScratchDir('vf-judge-');
   let room: RoomHandle | undefined;
   try {
     // 1. Starting commit + Builder patch, applied on the host (data only; no code runs).
@@ -501,7 +501,7 @@ export async function runJudge(o: {
     return cnc(`judge room error: ${(e as Error).message}`.slice(0, 300));
   } finally {
     if (room) await o.driver.destroy(room).catch(() => undefined);
-    rmSync(stage, { recursive: true, force: true });
+    removeScratchDir(stage);
   }
 }
 

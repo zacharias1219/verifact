@@ -73,7 +73,7 @@ const HIGH_RULES: { why: string; test: (p: string, base: string) => boolean }[] 
     why: 'auth, crypto, proxy, payments, or database path',
     test: (p, b) =>
       /\.(sql|prisma)$/.test(b) ||
-      /(^|[/._-])(auth\w*|oauth\w*|login|logout|sign-?in|sign-?up|session|sessions|passw(or)?d\w*|credentials?|secrets?|crypto\w*|cipher|signer|signing|keys?|keystore|proxy|proxies|payments?|billing|invoices?|checkout|stripe|subscriptions?|database|db|schema|migrations?)([/._-]|$)/.test(p),
+      /(^|[\s/._-])(auth\w*|oauth\w*|login|logout|sign-?in|sign-?up|session|sessions|passw(or)?d\w*|credentials?|secrets?|crypto\w*|cipher|signer|signing|keys?|keystore|proxy|proxies|payments?|billing|invoices?|checkout|stripe|subscriptions?|database|db|schema|migrations?)([\s/._-]|$)/.test(p),
   },
 ];
 

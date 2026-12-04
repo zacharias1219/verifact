@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { claudeCodeAgent } from '../agents/claude-code.js';
 import { ensureAgentImage } from '../agents/types.js';
 import { dockerPreflight } from '../commands/prove.js';
-import { closeRoomCreation, removeTaskResources } from '../controller/interrupt.js';
+import { closeRoomCreation, interruptTask } from '../controller/interrupt.js';
 import { runTask } from '../controller/run-task.js';
 import { loadSigningKey } from '../crypto/signer.js';
 import { prepareDependencies } from '../deps/dependency-prep.js';
@@ -32,10 +32,8 @@ export async function runTaskCommand(task: string, ctx: CliContext): Promise<num
   const driver = new HardenedContainerDriver({ runner: ctx.runner, labels: { ...ctx.services?.roomLabels, 'verifact.task': taskId } });
   const closeRooms = closeRoomCreation(driver);
   const interrupt = () => {
-    ctx.err('vf: interrupted; removing the rooms of this task');
-    void closeRooms()
-      .then(() => removeTaskResources(ctx.runner, taskId))
-      .finally(() => process.exit(130));
+    ctx.err('vf: interrupted; removing the rooms and temp folders of this task');
+    void interruptTask({ closeRooms, runner: ctx.runner, taskId, err: ctx.err }).finally(() => process.exit(130));
   };
   process.once('SIGINT', interrupt);
   process.once('SIGTERM', interrupt);

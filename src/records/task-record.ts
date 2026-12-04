@@ -57,7 +57,8 @@ export interface TaskPayload {
   attempts: AttemptRecord[];
   limits: { maxAttempts: number; builderTimeoutSec: number; judgeTimeoutSec: number; spendCapUsd: number };
   /** Estimated by the host proxy from the usage the model API reports, at the prices in policy.json. */
-  cost: { spentUsd: number; requests: number; inputTokens: number; outputTokens: number; capReached: boolean };
+  /** `capReached` is about metered spend only; `unmetered` names a call whose cost is unknown (absent in older records). */
+  cost: { spentUsd: number; requests: number; inputTokens: number; outputTokens: number; capReached: boolean; unmetered?: string | null };
   isolation: string[];
   checked: string[];
   unchecked: string[];

@@ -1,5 +1,6 @@
 import { VfError } from '../errors.js';
 import type { CommandRunner } from '../util/exec.js';
+import { removeAllScratchDirs } from '../util/scratch.js';
 
 /**
  * Cancellation: remove every container and network of one task by its label, which also covers a room that was still
@@ -36,4 +37,20 @@ export function closeRoomCreation<A extends unknown[], R>(driver: { create: (...
     closed = true;
     await Promise.allSettled([...pending]);
   };
+}
+
+/**
+ * What `vf run` does on Ctrl+C before the process ends: remove the task's rooms, and in every case the temp folders
+ * that hold copies of the repository. The caller exits afterwards, so no `finally` of the pipeline would run.
+ */
+export async function interruptTask(o: { closeRooms: () => Promise<void>; runner: CommandRunner; taskId: string; err: (line: string) => void }): Promise<void> {
+  try {
+    await o.closeRooms();
+    await removeTaskResources(o.runner, o.taskId);
+  } catch (e) {
+    o.err(`vf: could not remove the rooms of this task (docker label verifact.task=${o.taskId}): ${(e as Error).message}`);
+  } finally {
+    const left = removeAllScratchDirs();
+    if (left.length > 0) o.err(`vf: these temp folders could not be removed: ${left.join(', ')}`);
+  }
 }
