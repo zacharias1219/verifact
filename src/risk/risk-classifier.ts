@@ -142,8 +142,9 @@ export function parseUnifiedDiff(text: string): DiffFile[] {
       cur.status = 'copied';
       cur.oldPath = unquote(m[1]!);
     } else if ((m = /^copy to (.+)$/.exec(line))) cur.newPath = unquote(m[1]!);
-    else if ((m = /^--- (.+)$/.exec(line))) cur.oldPath = m[1] === '/dev/null' ? null : stripPrefix(unquote(m[1]!), 'a/');
-    else if ((m = /^\+\+\+ (.+)$/.exec(line))) cur.newPath = m[1] === '/dev/null' ? null : stripPrefix(unquote(m[1]!), 'b/');
+    // Git ends these two lines with a tab when the path holds a space; a tab that is part of a name is C-quoted.
+    else if ((m = /^--- (.+?)\t?$/.exec(line))) cur.oldPath = m[1] === '/dev/null' ? null : stripPrefix(unquote(m[1]!), 'a/');
+    else if ((m = /^\+\+\+ (.+?)\t?$/.exec(line))) cur.newPath = m[1] === '/dev/null' ? null : stripPrefix(unquote(m[1]!), 'b/');
     else if (/^Binary files .* differ$/.test(line)) cur.binary = true;
     else if (line === 'GIT binary patch') {
       cur.binary = true;
