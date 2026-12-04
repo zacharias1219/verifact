@@ -12,7 +12,7 @@ import type { RoomDriver, RoomExecResult, RoomHandle } from '../rooms/types.js';
 import type { CommandRunner } from '../util/exec.js';
 import { buildTar } from '../util/tar.js';
 import type { TarInput } from '../util/tar.js';
-import { HARNESS_SOURCE, NODE_FLAGS, WORKER_SOURCE, pairHarness, restsOnExitCodes } from './harness-runtime.js';
+import { HARNESS_SOURCE, NODE_FLAGS, TEST_FAILURES, WORKER_SOURCE, pairHarness, restsOnExitCodes } from './harness-runtime.js';
 import type { ChildLike, CommandOutcome, CommandRequest, ExecControl, HarnessOutcome } from './harness-runtime.js';
 import { parseVerdict } from './verdict-parser.js';
 import type { ParsedVerdict } from './verdict-parser.js';
@@ -59,13 +59,24 @@ const MAX_COMMAND_OUTPUT = 16 * 1024 * 1024;
 /**
  * Defect O: `docker exec` reports a failed start as 125 to 127 and a death by signal n as 128 + n. Neither is an
  * answer of the command, so a program that exits with one of these codes by itself also counts as failed.
+ * `anyCode` is for the run against an empty workspace, which can only withhold a pass: there a program that is
+ * missing (127) or dies is simply what the command does without the repository.
  */
-export function commandOutcome(r: RoomExecResult, marker: string): CommandOutcome {
+export function commandOutcome(r: RoomExecResult, marker: string, anyCode = false): CommandOutcome {
   if (r.timedOut) return { failed: 'timed out' };
   if (r.exitCode === null) return { failed: 'killed, or printed too much' };
   if (!r.stderr.startsWith(`${marker}\n`)) return { failed: 'did not start' };
-  if ((r.exitCode >= 125 && r.exitCode <= 127) || (r.exitCode > 128 && r.exitCode <= 192)) return { failed: `did not start or was killed (${r.exitCode})` };
+  if (!anyCode && ((r.exitCode >= 125 && r.exitCode <= 127) || (r.exitCode > 128 && r.exitCode <= 192))) return { failed: `did not start or was killed (${r.exitCode})` };
   return { code: r.exitCode, stdout: r.stdout, stderr: r.stderr.slice(marker.length + 1) };
+}
+/**
+ * Defect Y: whether a failed command leaves its further run unfinished. Only 125 to 127 from a command that did start is
+ * still an answer there: a replay that skips a build gets it from the program that was not built. A timeout, a failed
+ * start, no exit code, too much output, or a signal (129 to 192) says nothing about the test.
+ */
+function noAnswer(r: RoomExecResult, marker: string): boolean {
+  const any = commandOutcome(r, marker, true);
+  return 'failed' in any || any.code > 127;
 }
 const GUARD = `${JUDGE_PATHS.judge}/judge_guard.js`;
 
@@ -111,11 +122,11 @@ function verifyIdle() {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
   }
 }
-/** QA PR #4 defect S: /workspace holds exactly the submitted files, byte for byte, and /tmp is empty. */
-function verifyWorkspace() {
+/** QA PR #4 defect S: /workspace holds exactly the submitted files, byte for byte (or nothing at all), and /tmp is empty. */
+function verifyWorkspace(empty) {
   const host = process.env.VF_JUDGE_BASE; // unit tests on the host
   const root = (host ? path.dirname(base) : '') + '/workspace';
-  const W = JSON.parse(fs.readFileSync(path.join(base, 'workspace.json'), 'utf8'));
+  const W = empty ? { dirs: [], files: [] } : JSON.parse(fs.readFileSync(path.join(base, 'workspace.json'), 'utf8'));
   const dirs = new Set(W.dirs), files = new Map(W.files);
   let seen = 0;
   const walk = (rel) => {
@@ -160,8 +171,9 @@ if (cmd === 'record') {
   // Host unit tests point VF_JUDGE_BASE at a temp dir; in the room nothing can set it for this root exec.
   if (!process.env.VF_JUDGE_BASE) lockdown();
 } else if (cmd === 'verify-workspace') {
+  if (a.length > 0 && a.join(' ') !== 'empty') die('unknown mode');
   verifyIdle();
-  verifyWorkspace();
+  verifyWorkspace(a.length > 0);
 } else if (cmd === 'finalize') {
   verifyIdle();
   const order = [...M.visible.map((x) => x.id), ...M.hidden.map((x) => x.id)];
@@ -195,10 +207,25 @@ export interface JudgeDriver extends RoomDriver {
   spawnExec(handle: RoomHandle, cmd: string[], opts: { user: string; workdir?: string; tmpdir?: string }): ChildLike;
 }
 
+/** Why a further run of a passing hidden test (a replay, or the run against an empty workspace) did not finish. */
+export interface ReplayNote {
+  id: string;
+  run: 'empty_workspace' | 'replay';
+  /** The controlled command of a replay; null for the unchanged replay and the empty workspace. */
+  exec: number | null;
+  /** timeout: a time limit was hit. fault: no usable result. not_repeated: the unchanged replay no longer passed. */
+  ended: 'timeout' | 'fault' | 'not_repeated';
+  detail: string;
+  elapsedMs: number;
+  limitMs: number;
+}
+
 export interface JudgeOutcome extends ParsedVerdict {
   nonce: string;
   /** Host-side logs for local inspection only. Never passed to the Builder (see retry-redactor). */
   logs: { id: string; exitCode: number | null; timedOut: boolean; stdout: string; stderr: string }[];
+  /** Host-side only, like `logs`. */
+  replays: ReplayNote[];
 }
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -225,9 +252,10 @@ export async function runJudge(o: {
 }): Promise<JudgeOutcome> {
   const nonce = randomBytes(32).toString('hex');
   const logs: JudgeOutcome['logs'] = [];
+  const replays: ReplayNote[] = [];
   const expectedVisible = o.visibleChecks.length;
   const expectedHidden = o.suite?.suite.expectedCount ?? 0;
-  const finish = (p: ParsedVerdict): JudgeOutcome => ({ ...p, nonce, logs });
+  const finish = (p: ParsedVerdict): JudgeOutcome => ({ ...p, nonce, logs, replays });
   const cnc = (reason: string) => finish(parseVerdict({ verdictJson: null, nonce, expectedVisible, expectedHidden, error: reason }));
 
   const ids = new Set<string>();
@@ -274,6 +302,7 @@ export async function runJudge(o: {
       files: submitted.filter((i) => i.type === 'file').map((i) => [i.rel, createHash('sha256').update(i.data!).digest('hex')]),
     };
     const wsTar = buildTar(wsItems);
+    const emptyTar = buildTar(wsItems.slice(0, 2)); // /tmp and /workspace, with nothing in them
     const items: TarInput[] = [
       { path: 'verifact-judge', type: 'dir', mode: 0o700, uid: 0 },
       { path: 'verifact-judge/nonce', type: 'file', mode: 0o600, uid: 0, data: Buffer.from(nonce) },
@@ -330,15 +359,20 @@ export async function runJudge(o: {
     // 5. Hidden tests: harness (uid 10002, owns the test file) <-> host broker <-> code host (runner_app) for calls,
     //    and one `docker exec` as command_app per command.
     //    Every attempt gets a fresh harness, worker, temp dir, /tmp, and workspace.
-    const freshen = async () => {
+    const freshen = async (empty: boolean) => {
       for (const u of [COMMAND_USER, RUNNER_USER]) await o.driver.run(h, ['sh', '-c', wipe(u.uid)], { user: `${u.uid}:${u.gid}`, workdir: '/', timeoutMs: 60_000, keepOnTimeout: true });
-      await o.driver.copyInTar(h, wsTar, '/');
-      await guard(['verify-workspace']); // root: nothing still running, exactly the submitted patch, or could_not_check (QA defect S)
+      await o.driver.copyInTar(h, empty ? emptyTar : wsTar, '/');
+      await guard(empty ? ['verify-workspace', 'empty'] : ['verify-workspace']); // root: nothing still running, exactly these files, or could_not_check (QA defect S)
     };
     const restingOnExitCodes: string[] = [];
     const inspected = new Set<string>();
-    const attempt = async (t: { id: string; filename: string }, limitMs: number, control: ExecControl | null): Promise<HarnessOutcome> => {
-      await freshen();
+    /** `failed` collects why commands of an attempt failed; `unanswered` is set when one of them gave no answer. */
+    interface CommandFaults {
+      failed: string[];
+      unanswered: boolean;
+    }
+    const attempt = async (t: { id: string; filename: string }, limitMs: number, control: ExecControl | null, empty = false, faults: CommandFaults = { failed: [], unanswered: false }): Promise<HarnessOutcome> => {
+      await freshen(empty);
       const dir = `${JUDGE_PATHS.harness}/${randomBytes(16).toString('hex')}`;
       const file = `${dir}/${t.id}.cjs`;
       await o.driver.copyInTar(
@@ -355,9 +389,23 @@ export async function runJudge(o: {
       const running = new Set<Promise<unknown>>();
       const exec = (r: CommandRequest): Promise<CommandOutcome> => {
         const marker = randomBytes(16).toString('hex');
+        const failed = (why: string, unanswered: boolean) => {
+          faults.failed.push(`command ${r.cmd.join(' ').slice(0, 80)}: ${why}`);
+          if (unanswered) faults.unanswered = true;
+        };
         const p = o.driver
           .run(h, ['sh', '-c', START, 'vf', marker, ...r.cmd], { user: COMMAND, workdir: '/workspace', tmpdir: '/tmp', input: r.input, timeoutMs: Math.max(1, Math.min(r.timeoutMs, deadline - Date.now())), maxOutputBytes: MAX_COMMAND_OUTPUT, keepOnTimeout: true })
-          .then((x) => commandOutcome(x, marker));
+          .then(
+            (x) => {
+              const c = commandOutcome(x, marker, empty);
+              if ('failed' in c) failed(c.failed, noAnswer(x, marker));
+              return c;
+            },
+            (e: unknown) => {
+              failed(`did not start: ${(e as Error)?.message ?? String(e)}`, true);
+              throw e;
+            },
+          );
         running.add(p);
         const gone = () => void running.delete(p);
         p.then(gone, gone);
@@ -375,6 +423,8 @@ export async function runJudge(o: {
       }
       return out;
     };
+    const vacuous: string[] = []; // pass against an empty workspace too (defect W)
+    const undecided: string[] = []; // their run against an empty workspace did not finish
     for (const t of stopped ? [] : (o.suite?.suite.tests ?? [])) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
@@ -385,12 +435,43 @@ export async function runJudge(o: {
       // Only the harness's token-bound report can pass a hidden test; exit codes can only fail it.
       await record(t.id, out.status === 'pass' ? 0 : out.status === 'assertion_failed' ? 1 : out.status === 'timeout' ? null : 2, out.status === 'timeout');
       if (out.status !== 'pass') continue;
-      const replay = async (control: ExecControl | null): Promise<HarnessOutcome> => {
+      /** One further run of this passing test. Whatever keeps it from finishing, and any command fault, is noted in `replays`. */
+      const again = async (control: ExecControl | null, empty: boolean): Promise<{ r: HarnessOutcome; finished: boolean }> => {
         const left = deadline - Date.now();
-        if (left <= 0) return { ...out, status: 'timeout', category: null }; // out of time: fails closed
-        return attempt(t, Math.min(testTimeout, left, Math.max(10_000, elapsed * 3)), control);
+        const limitMs = Math.max(0, Math.min(testTimeout, left, Math.max(10_000, elapsed * 3)));
+        const begun = Date.now();
+        const note = (ended: ReplayNote['ended'], detail: string) =>
+          void replays.push({ id: t.id, run: empty ? 'empty_workspace' : 'replay', exec: control?.exec ?? null, ended, detail: detail.slice(0, 500), elapsedMs: Date.now() - begun, limitMs });
+        if (left <= 0) {
+          note('timeout', 'the time limit of the whole run was used up');
+          return { r: { ...out, status: 'timeout', category: null }, finished: false }; // fails closed
+        }
+        const faults: CommandFaults = { failed: [], unanswered: false };
+        let r: HarnessOutcome;
+        try {
+          r = await attempt(t, limitMs, control, empty, faults);
+        } catch (e) {
+          note('fault', (e as Error).message);
+          throw e;
+        }
+        const reported = r.status === 'pass' || (r.category !== null && TEST_FAILURES.has(r.category));
+        const { failed } = faults;
+        if (r.status === 'timeout') note('timeout', ['the hidden test did not finish', ...failed].join('; '));
+        else if (failed.length > 0) note(failed.some((f) => f.endsWith(': timed out')) ? 'timeout' : 'fault', failed.join('; '));
+        else if (!reported) note('fault', `no usable result from the harness: ${r.category ?? 'no report'}`);
+        else if (!empty && control === null && r.status !== 'pass') note('not_repeated', `the unchanged replay ended as ${r.category}`);
+        return { r, finished: r.status !== 'timeout' && reported && !faults.unanswered };
       };
-      if (await restsOnExitCodes(out, replay)) restingOnExitCodes.push(t.id);
+      /** Defect Y: an unfinished replay is neither a pass nor evidence, however the harness ended. */
+      const replayed = async (control: ExecControl | null): Promise<HarnessOutcome> => {
+        const { r, finished } = await again(control, false);
+        return finished ? r : { ...r, status: 'error', category: null };
+      };
+      // Defect W: the same test against an empty workspace. A pass there owes nothing to the patch.
+      const empty = await again(null, true);
+      if (empty.r.status === 'pass') vacuous.push(t.id);
+      else if (!empty.finished) undecided.push(t.id);
+      else if (await restsOnExitCodes(out, replayed)) restingOnExitCodes.push(t.id);
     }
 
     // 6. Guard writes the nonce-bound verdict; only that file is parsed.
@@ -401,8 +482,20 @@ export async function runJudge(o: {
     if (parsed.verdict === 'pass' && inspected.size > 0) {
       return cnc(`a debugger (Node inspector) was opened during ${inspected.size} hidden test(s): the judging processes may have been driven from outside`);
     }
-    if (parsed.verdict === 'pass' && restingOnExitCodes.length > 0) {
-      return cnc(`${restingOnExitCodes.length} hidden test(s) rest on an exit code, an empty output, or a side effect of a command whose exit code they check (or could not be replayed): no evidence, whatever else passed`);
+    const unproven = [
+      vacuous.length > 0 ? `${vacuous.length} hidden test(s) also pass against an empty workspace (${vacuous.join(', ')}): they prove nothing about the patch` : '',
+      undecided.length > 0 ? `${undecided.length} hidden test(s) did not finish their run against an empty workspace (${undecided.join(', ')})` : '',
+      restingOnExitCodes.length > 0
+        ? `${restingOnExitCodes.length} hidden test(s) rest on an exit code, an empty output, no command they run, or, beside a call or get, a side effect of a command whose exit code they check (or could not be replayed) (${restingOnExitCodes.join(', ')}): no evidence, whatever else passed`
+        : '',
+    ].filter(Boolean);
+    if (parsed.verdict === 'pass' && unproven.length > 0) {
+      const notes = replays
+        .filter((n) => undecided.includes(n.id) || restingOnExitCodes.includes(n.id))
+        .sort((a, b) => Number(b.ended === 'timeout') - Number(a.ended === 'timeout'))
+        .slice(0, 3)
+        .map((n) => `${n.id} ${n.run}${n.exec === null ? '' : ` of command ${n.exec}`}: ${n.ended} after ${n.elapsedMs} ms (${n.detail.slice(0, 120)})`);
+      return cnc([...unproven, ...notes].join('; '));
     }
     return finish(parsed);
   } catch (e) {

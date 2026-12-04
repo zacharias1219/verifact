@@ -201,8 +201,9 @@ const rpc = (m) => {
   try { line = pack(Object.assign({}, m, { id })); } catch { fault('bad_request'); }
   return new Promise((resolve, reject) => { pending.set(id, { resolve, reject }); toWorker(line); });
 };
-const call = (module, exportName, ...args) => rpc({ op: 'call', module, export: exportName == null ? null : exportName, args });
-const get = (module, exportName) => rpc({ op: 'get', module, export: exportName == null ? null : exportName });
+let calls = 0; // call and get requests; the host judges a test that only runs commands differently
+const call = (module, exportName, ...args) => (calls++, rpc({ op: 'call', module, export: exportName == null ? null : exportName, args }));
+const get = (module, exportName) => (calls++, rpc({ op: 'get', module, export: exportName == null ? null : exportName }));
 const exits = [], outputs = [];
 const exec = (cmd, opts) => {
   if (!Array.isArray(cmd) || cmd.length === 0 || !cmd.every((a) => typeof a === 'string')) fault('bad_request');
@@ -257,7 +258,7 @@ async function start() {
     if (refused) return finish({ ok: false, category: 'module_refused', assertions }); // also when the test swallowed it
     if (protocolError) return finish({ ok: false, category: 'protocol_error', assertions });
     if (assertions === 0) return finish({ ok: false, category: 'no_assertions', assertions });
-    finish({ ok: true, assertions, exits, outputs: recorded() });
+    finish({ ok: true, assertions, calls, exits, outputs: recorded() });
   } catch (e) {
     if (refused) return finish({ ok: false, category: 'module_refused', assertions });
     finish({ ok: false, category: e && (e instanceof AssertionErrorType || e.code === 'ERR_ASSERTION') ? 'assertion_failed' : 'error', assertions });
@@ -299,6 +300,8 @@ export type HarnessStatus = 'pass' | 'assertion_failed' | 'error' | 'timeout';
 export interface HarnessOutcome {
   status: HarnessStatus;
   assertions: number;
+  /** call and get requests the test made (passing reports only); null when unknown. */
+  calls: number | null;
   /** Harness-reported reason for a failure; null without a valid report. */
   category: string | null;
   /** Exit code of each exec, in call order (passing reports only). */
@@ -522,13 +525,13 @@ export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; to
   ]);
   clearTimeout(grace);
 
-  const base = { category: null as string | null, exits: [] as number[], outputs: [] as (ExecOutput | null)[], inspector, harnessExit, harnessStderr: harnessStderr.slice(-4000), workerStderr: workerStderr.slice(-4000) };
+  const base = { calls: null as number | null, category: null as string | null, exits: [] as number[], outputs: [] as (ExecOutput | null)[], inspector, harnessExit, harnessStderr: harnessStderr.slice(-4000), workerStderr: workerStderr.slice(-4000) };
   if (offProtocol) return { status: 'error', assertions: 0, ...base, category: 'protocol_error' };
   if (timedOut) return { status: 'timeout', assertions: 0, ...base };
   const lines = harnessStderr.split(/\r?\n/).filter((l) => l.startsWith(`VF-HARNESS-RESULT ${o.token} `));
   if (lines.length !== 1) return { status: 'error', assertions: 0, ...base };
   if (workerGone) return { status: 'error', assertions: 0, ...base };
-  let r: { ok?: unknown; assertions?: unknown; category?: unknown; exits?: unknown; outputs?: unknown; inspector?: unknown };
+  let r: { ok?: unknown; assertions?: unknown; calls?: unknown; category?: unknown; exits?: unknown; outputs?: unknown; inspector?: unknown };
   try {
     r = JSON.parse(lines[0]!.slice(`VF-HARNESS-RESULT ${o.token} `.length)) as typeof r;
   } catch {
@@ -539,7 +542,8 @@ export async function pairHarness(o: { harness: ChildLike; worker: ChildLike; to
   const exits = Array.isArray(r.exits) && r.exits.every((c) => Number.isSafeInteger(c)) ? (r.exits as number[]) : null;
   if (r.ok === true && assertions > 0 && harnessExit === 0 && exits !== null) {
     const raw: unknown[] = Array.isArray(r.outputs) ? r.outputs : [];
-    return { status: 'pass', assertions, ...base, exits, outputs: exits.map((_c, i) => asOutput(raw[i])) };
+    const calls = Number.isSafeInteger(r.calls) ? (r.calls as number) : null;
+    return { status: 'pass', assertions, ...base, calls, exits, outputs: exits.map((_c, i) => asOutput(raw[i])) };
   }
   const category = typeof r.category === 'string' ? r.category : null;
   return { status: category === 'assertion_failed' ? 'assertion_failed' : 'error', assertions, ...base, category };
@@ -551,25 +555,29 @@ function asOutput(x: unknown): ExecOutput | null {
 }
 
 /** Replay endings that show the test used what the command produced: it asserted, threw, or missed its state. */
-const EVIDENCE = new Set(['assertion_failed', 'error', 'no_assertions', 'load_failed', 'bad_target', 'exec_failed']);
+export const TEST_FAILURES: ReadonlySet<string> = new Set(['assertion_failed', 'error', 'no_assertions', 'load_failed', 'bad_target', 'exec_failed']);
 
 /**
- * Chief rulings on QA defects Q, T, and U: an exit code, an empty output, and a command's side effects in a test
- * that also depends on its exit code carry no evidence. For each exec of a passing test, replay the test with that
- * command not run:
+ * Chief rulings on QA defects Q, T, U, and W, one requirement per test: an exit code and an empty output carry no
+ * evidence. For each exec of a passing test, replay the test with that command not run:
  * - it only exits with the same code. Still passing means its output is unused, so the code must be unused too, and
  *   the test must also accept a random output line; expecting emptiness is not evidence (Q, U);
- * - otherwise it prints what it printed before. Still passing means its output is the evidence. If not, the test
- *   rests on its side effects, which is accepted only when the test does not depend on its exit code (T).
- * Last, all commands that passed alone are left out together, so two of them cannot vouch for each other's effects.
- * Fails closed: an unrepeatable test, a crash, a timeout, or a missing report counts as resting on exit codes.
+ * - otherwise the test needs it. In a test that only runs commands that settles it: its output or its side effects,
+ *   and state passed from one command to the next is ordinary (add, then list), also beside a checked exit code.
+ * - In a test that also calls or gets, it prints what it printed before. Still passing means its output is the
+ *   evidence. If not, the test rests on its side effects, accepted only when the test does not depend on that
+ *   command's exit code: a marker left by a command that is checked for nothing else could otherwise carry the call
+ *   (T). There, commands that passed alone are also left out together, so two of them cannot vouch for each other.
+ * A test that only runs commands and passes without each of them proves nothing, whatever it asserts (W).
+ * Fails closed: an unrepeatable test, a crash, a timeout, or a missing report counts as resting on exit codes. The caller
+ * reports a replay in which a command gave no answer that way too (Y).
  */
-export async function restsOnExitCodes(first: Pick<HarnessOutcome, 'exits' | 'outputs'>, replay: (control: ExecControl | null) => Promise<HarnessOutcome>): Promise<boolean> {
+export async function restsOnExitCodes(first: Pick<HarnessOutcome, 'calls' | 'exits' | 'outputs'>, replay: (control: ExecControl | null) => Promise<HarnessOutcome>): Promise<boolean> {
   if (first.exits.length === 0) return false;
   const run = async (control: ExecControl): Promise<'pass' | 'evidence' | 'unknown'> => {
     const r = await replay(control);
     if (r.status === 'pass') return 'pass';
-    return r.category !== null && EVIDENCE.has(r.category) ? 'evidence' : 'unknown';
+    return r.category !== null && TEST_FAILURES.has(r.category) ? 'evidence' : 'unknown';
   };
   const dependsOnCode = async (exec: number, code: number, really: boolean): Promise<boolean> => {
     for (const other of [code === 0 ? 1 : 0, code === 213 ? 214 : 213]) {
@@ -577,8 +585,10 @@ export async function restsOnExitCodes(first: Pick<HarnessOutcome, 'exits' | 'ou
     }
     return false;
   };
+  const commandsOnly = first.calls === 0; // unknown counts as calling
   const left: ExecControl[] = []; // commands the test passes without, one at a time
   const printing: ExecControl[] = []; // those of them whose output is used
+  let needed = 0; // commands whose output or side effects the test cannot do without
   for (const [i, code] of first.exits.entries()) {
     const silent: ExecControl = { exec: i, code, stdout: '', stderr: '', run: false };
     const blank = await run(silent);
@@ -590,6 +600,8 @@ export async function restsOnExitCodes(first: Pick<HarnessOutcome, 'exits' | 'ou
       left.push(silent);
       continue;
     }
+    needed++;
+    if (commandsOnly) continue;
     const output = first.outputs[i] ?? null;
     const same: ExecControl | null = output && { ...silent, ...output };
     const replayed = same === null ? 'evidence' : await run(same);
@@ -599,7 +611,8 @@ export async function restsOnExitCodes(first: Pick<HarnessOutcome, 'exits' | 'ou
       printing.push(same);
     } else if (await dependsOnCode(i, code, true)) return true;
   }
-  if (left.length > 1) {
+  if (commandsOnly && needed === 0) return true;
+  if (left.length > 1 && !commandsOnly) {
     const together = await run({ ...left[0]!, with: left.slice(1) });
     if (together === 'unknown') return true;
     if (together !== 'pass') for (const c of printing) if (await dependsOnCode(c.exec, c.code, true)) return true;

@@ -14,7 +14,8 @@ In development, with no release. The full task loop is incomplete.
 | Secret scanner, risk classifier, offline dependency prep | Built as modules |
 | Examiner room, offline Judge, verdict parser | Built as modules; PR #4 merged without a QA PASS |
 | Inspector-route fix (defect V) | Merged in PR #5 with a QA PASS for that route only |
-| Commands outside the code host (PR #5 slice 2) | Builder-tested; QA access checks done on `1adf381`; recheck of the latest revision pending |
+| Commands outside the code host (PR #5 slice 2) | Merged in PR #8 with a QA PASS on `240db8c` |
+| Evidence rule and empty-workspace run (PR #5 slice 3) | Open PR; QA found defect Y on `d65c5f8`, fixed by the builder; QA recheck pending |
 | `vf run`, `vf apply`, `vf list`, `vf inspect` | Planned |
 | `vf attacks`, golden eval suite | Planned |
 
@@ -52,7 +53,7 @@ Known and accepted limits of a black-box judge:
 1. **Judge detection.** A patch can detect that it is being judged and behave correctly only there. A black-box judge cannot prevent this. Randomizing the runtime path per run is planned as a partial mitigation; the path is fixed in the current code.
 2. **Inspector and same-user access (defect V, strike 1).** The inspector route is closed on `main` as of `34b8778`: both processes start with `--disable-sigusr1` and handle SIGUSR1, the debugger-opening routes are refused, the guard is loaded into every worker thread, and an opened or refused debugger turns a `pass` into `could_not_check` (a real `fail` stays `fail`). This closes one route; the defect class stays open.
    - **Out-of-process split (PR #5 slice 2):** commands run under a third uid outside the code host (see the specification).
-     - **Refused to a command, measured:** signalling the code host, listing its descriptors, opening its request and reply pipes, reading its environment and following its working directory were allowed on `31389ba` and are refused on the split. Independent QA measured this on `1adf381`, and a live test in `tests/integration/judge-split-live.test.ts` holds it. QA has not yet judged the revision that adds the test.
+     - **Refused to a command, measured:** signalling the code host, listing its descriptors, opening its request and reply pipes, reading its environment and following its working directory were allowed on `31389ba` and are refused on the split. Independent QA measured this on `1adf381`, and a live test in `tests/integration/judge-split-live.test.ts` holds it. QA passed `240db8c`, which adds the test.
      - **Unproven, memory:** the kernel refused `/proc/<pid>/mem` of the code host on `31389ba` too, so the split gets no credit for it.
      - **Unproven, survival into the next attempt:** the independent case for a process outliving its attempt did not succeed on `31389ba` either, which already cleaned it up. Checks on the split find nothing left, which is not a before and after proof.
    - **Open:** `execve`, native addons, code that drives itself, and any process the code host starts itself, which shares its uid and therefore that access.
@@ -68,7 +69,7 @@ Known and accepted limits of a black-box judge:
    - **Read from the code, unmeasured:** any other file or directory that one untrusted uid deliberately creates as `0600` or `0700` and the other must open; on a Windows host, a single command line longer than about 32,000 characters.
 9. **Exit codes treated as faults.** A command that exits with 125 to 127 or 129 to 192 counts as not run or killed, so a test that expects such a code fails.
 
-There is also open work: in measured cases, a wrong patch can still get `pass` when a hidden test relies on weak output or side-effect evidence. A stricter evidence rule and an empty-workspace control are planned in later slices.
+Each hidden test covers one requirement, and each passing test runs once more against an empty repository, where it must fail. A wrong patch can still get `pass` when a weak test slips through approval: for example, state passed from one command to a later one counts as evidence, and so does any output that an empty repository cannot produce. The specification lists these limits (section 8, limit 10).
 
 Treat a `pass` as evidence for the approved tests, and review the patch before applying it.
 

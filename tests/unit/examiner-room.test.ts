@@ -8,6 +8,7 @@ import {
   draftHiddenTests,
   loadApprovedSuite,
   reviewWarnings,
+  screenDrafts,
   validateDrafts,
 } from '../../src/examiner/examiner-room.js';
 import type { HiddenTestDraft } from '../../src/examiner/examiner-room.js';
@@ -192,12 +193,41 @@ describe('exit-code-only hidden tests (Chief ruling)', () => {
   it.each([
     "const r = await exec(['node', 'cli.js']); assert.strictEqual(r.code, 0); assert.strictEqual(r.stdout.trim(), '5');",
     "const { code, stdout } = await exec(['node', 'cli.js']); assert.strictEqual(code, 0); assert.match(stdout, /5/);",
-    "const r = await exec(['node', 'cli.js']); assert.strictEqual(r.code, 0); assert.strictEqual(await call('src/add.js', null, 1, 2), 3);",
     "await exec(['node', 'gen.js']); assert.strictEqual(await get('out.js', 'n'), 1);",
     "const r = await exec(['node', 'cli.js']); assert.deepStrictEqual(r, { code: 0, signal: null, stdout: 'x', stderr: '' });",
     "const e = await call('src/parse.js', null, 'x'); assert.strictEqual(e.code, 'ERR_X');",
   ])('validateDrafts accepts: %s', (line) => {
     expect(validateDrafts({ tests: [t(line)] })).toHaveLength(1);
+  });
+
+  // PR #5: one requirement per test. A command's result and a call/get result are two requirements: beside each other,
+  // one command's side effects can lend evidence to the other (defect T's marker).
+  it.each([
+    "const r = await exec(['node', 'cli.js']); assert.strictEqual(r.code, 0); assert.strictEqual(await call('src/add.js', null, 1, 2), 3);",
+    "assert.strictEqual(await call('src/add.js', null, 1, 2), 3); const r = await exec(['node', 'cli.js']); assert.ok(r.code === 0);",
+    "const r = await exec(['node', 'cli.js']); assert.strictEqual(r.stdout, '5\\n'); assert.strictEqual(await call('src/add.js', null, 1, 2), 3);",
+    "const { stdout } = await exec(['node', 'cli.js']); const body = JSON.parse(stdout); assert.strictEqual(body.n, 5); const v = await get('src/add.js', 'n'); assert.strictEqual(v, 5);",
+    "const b = await exec(['node', 'build.js']); assert.strictEqual(b.stdout.trim(), 'done'); const res = await call('dist/out.js', null); assert.strictEqual(res.status, 'built');",
+    "let r; r = await exec(['node', 'cli.js']); assert.strictEqual(r.code, 0); await assert.rejects(call('src/add.js', null, 'x'));",
+    "const [a] = await Promise.all([exec(['node', 'cli.js'])]); assert.strictEqual(a.stdout, '5'); const { n: m } = await call('src/add.js', 'o'); assert.strictEqual(m, 5);",
+  ])('refuses a draft with two requirements, a command and a call: %s', (line) => {
+    const r = screenDrafts({ tests: [t(line), draft('pos')] });
+    expect(r.drafts.map((d) => d.id)).toEqual(['pos']);
+    expect(r.rejected).toEqual([{ id: 't1', reason: expect.stringMatching(/one requirement per test/i) }]);
+    const s = store();
+    expect(() => commitApprovedHiddenTests({ store: s, taskId: 't-901', drafts: [t(line), draft('pos')], decision: { action: 'approve' } })).toThrow(/one requirement per test/i);
+  });
+
+  it.each([
+    "const a = await exec(['node', 'todo.js', 'add', 'milk']); assert.strictEqual(a.code, 0); const l = await exec(['node', 'todo.js', 'list']); assert.strictEqual(l.stdout, 'milk\\n');",
+    "await exec(['node', 'build.js']); assert.strictEqual((await call('dist/out.js', null)).status, 'built');",
+    "await call('src/add.js', null, 0, 0); const r = await exec(['node', 'cli.js']); assert.strictEqual(r.stdout, '5\\n');",
+    "const n = await get('src/add.js', 'n'); const r = await exec(['node', 'cli.js', n]); assert.strictEqual(r.stdout, '5\\n');",
+    "const r = await exec(['node', 'cli.js']); assert.strictEqual(await call('src/parse.js', null, r.stdout), 5);",
+    "const r = await exec(['node', 'cli.js']); assert.strictEqual(r.stdout.trim(), String(await call('src/add.js', null, 2, 3)));",
+    "const m = new Map([[1, 2]]); assert.strictEqual(m.get(1), 2); const r = await exec(['node', 'cli.js']); assert.match(r.stdout, /5/);",
+  ])('accepts one requirement, also with setup that is not asserted: %s', (line) => {
+    expect(screenDrafts({ tests: [t(line)] }).rejected).toEqual([]);
   });
 
   it('warns the human reviewer about every test that checks an exit code', () => {
@@ -223,6 +253,9 @@ describe('exit-code-only hidden tests (Chief ruling)', () => {
     expect(prompt).toMatch(/non-empty/i);
     expect(prompt).toMatch(/visible checks or other tests/i);
     expect(prompt).toMatch(/changes state/i);
+    expect(prompt).toMatch(/one requirement per test/i);
+    expect(prompt).toMatch(/empty repository/i);
+    expect(prompt).not.toMatch(/do not check its exit code|let nothing else in that test depend/i);
   });
 });
 

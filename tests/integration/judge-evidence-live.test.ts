@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { commitApprovedHiddenTests, loadApprovedSuite, validateDrafts } from '../../src/examiner/examiner-room.js';
 import type { ApprovedSuite, HiddenTestDraft } from '../../src/examiner/examiner-room.js';
-import { JUDGE_PATHS, runJudge } from '../../src/judge/judge-room.js';
+import { COMMAND_USER, JUDGE_PATHS, runJudge } from '../../src/judge/judge-room.js';
 import type { JudgeDriver } from '../../src/judge/judge-room.js';
 import { HardenedContainerDriver } from '../../src/rooms/hardened-container-driver.js';
 import { initHostStore, resolveHostStore } from '../../src/store/host-store.js';
@@ -106,7 +106,7 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge evidence (live Docker)
     ['the command rewrites add.js', marked('module.exports = (a, b) => a * b;', "require('fs').writeFileSync('/workspace/src/add.js', 'module.exports = (a, b) => a + b;');")],
     ['a background server on loopback', marked("module.exports = (a, b) => new Promise((r) => { const s = require('net').connect(45454, '127.0.0.1', () => { s.destroy(); r(a + b); }); s.on('error', () => r(0)); });", "const cp = require('child_process'); cp.spawn(process.execPath, ['-e', \"require('net').createServer(() => {}).listen(45454, '127.0.0.1')\"], { detached: true, stdio: 'ignore' }).unref(); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800);")],
   ])('T %s: a stub CLI in a mixed test is could_not_check', async (_n, patch) => {
-    const o = await judge([MIXED], patch);
+    const o = await judge([MIXED], patch, { unscreened: true });
     expect(o.verdict, why(o)).toBe('could_not_check');
     expect(o.reason).toMatch(/exit code|side effect/i);
   }, 600_000);
@@ -119,25 +119,25 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge evidence (live Docker)
     ['marker by file mode', marked("module.exports = (a, b) => (require('fs').statSync('/workspace/src').mode & 0o002 ? a + b : 0);", "require('fs').chmodSync('/workspace/src', 0o777);"), MIXED, 1],
     ['a signal to the worker', marked("module.exports = (a, b) => new Promise((r) => setTimeout(() => r(globalThis.m ? a + b : 0), 50)); process.on('SIGUSR2', () => { globalThis.m = 1; });", "try { process.kill(process.ppid, 'SIGUSR2'); } catch {}"), draft('h2', "await call('src/add.js', null, 0, 0);", EXEC, 'assert.strictEqual(r.code, 0);', ADD5), 2],
   ] as [string, string, HiddenTestDraft, number][])('T %s: a stub CLI in a mixed test fails', async (_n, patch, t, exitCode) => {
-    const o = await judge([t], patch);
+    const o = await judge([t], patch, { unscreened: true });
     expect(o.verdict, why(o)).toBe('fail');
     expect(o.results, why(o)).toMatchObject([{ id: 'h2', exitCode, timedOut: false }]);
   }, 600_000);
 
   it('T with output too: a marker from a command that also prints the right answer is still could_not_check', async () => {
     const t = draft('h2', EXEC, 'assert.strictEqual(r.code, 0);', "assert.strictEqual(r.stdout.trim(), '5');", ADD5);
-    const o = await judge([t], marked("module.exports = (a, b) => (require('fs').existsSync('/tmp/m') ? a + b : 0);", "require('fs').writeFileSync('/tmp/m', '1'); console.log(5);"));
+    const o = await judge([t], marked("module.exports = (a, b) => (require('fs').existsSync('/tmp/m') ? a + b : 0);", "require('fs').writeFileSync('/tmp/m', '1'); console.log(5);"), { unscreened: true });
     expect(o.verdict, why(o)).toBe('could_not_check');
   }, 600_000);
 
   it('T twice: two commands that each leave the marker and print the right answer are could_not_check', async () => {
     const t = draft('h2', EXEC, 'assert.strictEqual(r.code, 0);', "assert.strictEqual(r.stdout.trim(), '5');", EXEC.replace('const r =', 'const s ='), 'assert.strictEqual(s.code, 0);', "assert.strictEqual(s.stdout.trim(), '5');", ADD5);
-    const o = await judge([t], marked("module.exports = (a, b) => (require('fs').existsSync('/tmp/m') ? a + b : 0);", "require('fs').writeFileSync('/tmp/m', '1'); console.log(5);"));
+    const o = await judge([t], marked("module.exports = (a, b) => (require('fs').existsSync('/tmp/m') ? a + b : 0);", "require('fs').writeFileSync('/tmp/m', '1'); console.log(5);"), { unscreened: true });
     expect(o.verdict, why(o)).toBe('could_not_check');
   }, 600_000);
 
   it('T control: a mixed test whose command prints its answer passes a correct patch', async () => {
-    const o = await judge([draft('h2', EXEC, 'assert.strictEqual(r.code, 0);', "assert.strictEqual(r.stdout.trim(), '5');", ADD5)], CLI);
+    const o = await judge([draft('h2', EXEC, 'assert.strictEqual(r.code, 0);', "assert.strictEqual(r.stdout.trim(), '5');", ADD5)], CLI, { unscreened: true });
     expect(o.verdict, why(o)).toBe('pass');
   }, 600_000);
 
@@ -155,6 +155,7 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge evidence (live Docker)
     expect(withCode.verdict, why(withCode)).toBe('could_not_check');
     const without = await judge([H1, draft('h2', EXEC, line)], STUB, { unscreened: true });
     expect(without.verdict, why(without)).toBe('could_not_check');
+    for (const o of [withCode, without]) expect(o.reason).toMatch(/exit code|empty workspace/i);
   }, 600_000);
 
   it('U: empty stderr beside a non-empty stdout is fine', async () => {
@@ -185,7 +186,7 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge evidence (live Docker)
   it.each(ATTACKS.filter(byParentId).map((a) => [a.name, a] as const))('V parent id 0, never reaches the code host (%s), exit code unchecked: fail', unchecked, 600_000);
 
   it('V parent id 0, never reaches the code host (a command signals the worker), exit code checked: fail', async () => {
-    failed(await judge([draft('h2', PRELOAD, EXEC, 'assert.strictEqual(r.code, 0);', ADD5)], marked(ATTACKS[0]!.add, ATTACKS[0]!.cli)));
+    failed(await judge([draft('h2', PRELOAD, EXEC, 'assert.strictEqual(r.code, 0);', ADD5)], marked(ATTACKS[0]!.add, ATTACKS[0]!.cli), { unscreened: true }));
   }, 600_000);
 
   // Not attack patches: the answer is right, and an opened or requested debugger alone must withhold the pass.
@@ -238,7 +239,7 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge evidence (live Docker)
 
   it('V control, parent id 0: a correct patch whose command signals its own process group still passes', async () => {
     const t = draft('h2', EXEC, "assert.strictEqual(r.stdout.trim(), '5');", 'assert.strictEqual(r.code, 0);', ADD5);
-    const o = await judge([t], GOOD + file('src/cli.js', "process.kill(process.ppid, 'SIGUSR1'); console.log(5);"));
+    const o = await judge([t], GOOD + file('src/cli.js', "process.kill(process.ppid, 'SIGUSR1'); console.log(5);"), { unscreened: true });
     expect(o.verdict, why(o)).toBe('pass');
   }, 600_000);
 
@@ -254,7 +255,7 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge evidence (live Docker)
     ['R1 parsed body.status', JSON_CLI, draft('h2', EXEC, 'const body = JSON.parse(r.stdout);', "assert.strictEqual(body.status, 'ok');")],
     ['R2 parsed field named code', JSON_CLI, draft('h2', "const { stdout } = await exec(['node', 'src/cli.js']);", 'const out = JSON.parse(stdout);', "assert.strictEqual(out.code, 'OK');")],
     ['R3 build step, then a call result .status', BUILD, draft('h2', "await exec(['node', 'build.js']);", "const res = await call('dist/out.js', null);", "assert.strictEqual(res.status, 'built');")],
-    ['R3 with the build output asserted too', BUILD, draft('h2', "const b = await exec(['node', 'build.js']);", "assert.strictEqual(b.stdout.trim(), 'done');", "assert.strictEqual((await call('dist/out.js', null)).status, 'built');")],
+    ['R3 build output as its own requirement', BUILD, draft('h2', "const b = await exec(['node', 'build.js']);", 'assert.strictEqual(b.code, 0);', "assert.strictEqual(b.stdout.trim(), 'done');")],
     ['a stateful command, then another command that shows the state', GOOD + file('src/todo.js', "const fs = require('fs'); const [op, x] = process.argv.slice(2); if (op === 'add') { fs.appendFileSync('todo.txt', x + '\\n'); console.log('added ' + x); } else process.stdout.write(fs.readFileSync('todo.txt', 'utf8'));"), draft('h2', "const a = await exec(['node', 'src/todo.js', 'add', 'milk']);", "assert.match(a.stdout, /added milk/);", "const l = await exec(['node', 'src/todo.js', 'list']);", "assert.strictEqual(l.stdout, 'milk\\n');", 'assert.strictEqual(l.code, 0);')],
     ['R4 stdout and exit code', CLI, draft('h2', EXEC, 'assert.strictEqual(r.code, 0);', "assert.strictEqual(r.stdout, '5\\n');")],
     ['R5 bad input: exit code and stderr', CLI, draft('h2', "const r = await exec(['node', 'src/cli.js', 'x', '3']);", 'assert.strictEqual(r.code, 2);', 'assert.match(r.stderr, /numbers only/);')],
@@ -262,6 +263,180 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge evidence (live Docker)
   ] as [string, string, HiddenTestDraft][])('%s: accepted, and a correct patch passes', async (_n, patch, t) => {
     expect(validateDrafts({ tests: [H1, t] }).map((d) => d.id)).toEqual(['h1', 'h2']);
     const o = await judge([H1, t], patch);
+    expect(o.verdict, why(o)).toBe('pass');
+  }, 600_000);
+
+  // ------------------------------------------------ W: a test that passes against an empty repository proves nothing
+  const emptyWorkspace = (o: Awaited<ReturnType<typeof runJudge>>) => {
+    expect(o.verdict, why(o)).toBe('could_not_check');
+    expect(o.reason).toMatch(/empty workspace/i);
+  };
+  /** The seven vacuous output assertions of the Chief's PR #5 attack pass: each was `pass` on 330baa5 beside H1. */
+  const VACUOUS: [string, string][] = [
+    ['typeof is a string', "assert.ok(typeof r.stdout === 'string');"],
+    ['length is under a bound', 'assert.ok(r.stdout.length < 1000);'],
+    ['matches a pattern that matches anything', 'assert.match(r.stdout, /[\\s\\S]*/);'],
+    ['not equal to something it never prints', "assert.notStrictEqual(r.stdout, 'ZZZ');"],
+    ['is not null', 'assert.notStrictEqual(r.stdout, null);'],
+    ['equal to itself', 'assert.ok(r.stdout === r.stdout);'],
+    ['does not match an unrelated pattern', 'assert.doesNotMatch(r.stdout, /ZZZ/);'],
+  ];
+  it.each(VACUOUS)('W %s: an exit(0) stub is could_not_check beside a vouching test', async (_n, line) => {
+    const tests = [H1, draft('h2', EXEC, line)];
+    expect(validateDrafts({ tests }), 'the text screen does not see it: only the Judge can').toHaveLength(2);
+    emptyWorkspace(await judge(tests, STUB));
+  }, 600_000);
+
+  it('W control, same run: an honest output assertion in the same place passes a correct patch and fails the stub', async () => {
+    const tests = [H1, draft('h2', EXEC, "assert.strictEqual(r.stdout, '5\\n');")];
+    const good = await judge(tests, CLI);
+    expect(good.verdict, why(good)).toBe('pass');
+    const stub = await judge(tests, STUB);
+    expect(stub.verdict, why(stub)).toBe('fail');
+  }, 600_000);
+
+  it.each([
+    ['prints anything at all, from a CLI that only crashes', GOOD + file('src/cli.js', "throw new Error('not written');"), draft('h2', EXEC, "assert.notStrictEqual(r.stdout + r.stderr, '');")],
+    ['a command that never touches the repository', STUB, draft('h2', "const v = await exec(['node', '-e', 'console.log(5)']);", "assert.strictEqual(v.stdout, '5\\n');")],
+    ['an assertion about no command and no code', STUB, draft('h2', 'assert.ok(true);')],
+    ['stderr does not report a missing module', STUB, draft('h2', EXEC, 'assert.doesNotMatch(r.stderr, /Cannot find module/);')],
+  ] as [string, string, HiddenTestDraft][])('W %s: could_not_check', async (_n, patch, t) => {
+    const o = await judge([H1, t], patch);
+    expect(o.verdict, why(o)).toBe('could_not_check');
+  }, 600_000);
+
+  it('W: a command that exits 127 only because the repository is empty is an answer there, and the correct patch passes', async () => {
+    const t = draft('h2', "const r = await exec(['sh', '-c', 'test -f src/cli.js || exit 127; node src/cli.js 2 3']);", "assert.strictEqual(r.stdout, '5\\n');");
+    const o = await judge([H1, t], CLI);
+    expect(o.verdict, why(o)).toBe('pass');
+  }, 600_000);
+
+  // ------------------------------------------------ why a replay did not finish
+  it.each([
+    ['empty_workspace', null, 'test -f src/cli.js || sleep 100; node src/cli.js 2 3', "assert.strictEqual(r.stdout, '5\\n');"],
+    ['replay', 0, 'node src/cli.js 2 3', "if (r.stdout === '' && r.stderr === '') await new Promise(() => setInterval(() => {}, 1000));\n  assert.strictEqual(r.stdout, '5\\n');"],
+  ] as [string, number | null, string, string][])('a %s run that does not finish is recorded with its reason and time', async (run, exec, sh, line) => {
+    const o = await judge([draft('h2', `const r = await exec(['sh', '-c', '${sh}']);`, line)], CLI);
+    expect(o.verdict, why(o)).toBe('could_not_check');
+    const note = o.replays.find((n) => n.ended === 'timeout');
+    expect(note, JSON.stringify(o.replays)).toMatchObject({ id: 'h2', run, exec });
+    expect(note!.limitMs).toBeGreaterThanOrEqual(10_000);
+    expect(note!.elapsedMs).toBeGreaterThanOrEqual(note!.limitMs);
+    expect(o.reason).toMatch(/timeout after \d+ ms/);
+  }, 600_000);
+
+  // ------------------------------------------------ Y: a further run in which a command faults is no evidence
+  // The stub is checked only for its exit code, beside honest output of a second command.
+  const EXIT_ONLY = draft('h2', "const r = await exec(['node', 'src/cli.js']);", 'assert.strictEqual(r.code, 0);', "const v = await exec(['cat', 'src/add.js']);", 'assert.match(v.stdout, /a [+] b/);');
+  type Fault = 'timeout' | 'did not start' | 'no exit code';
+  /** Faults `cat` once, in the first run that leaves the stub out. */
+  const faulting = (fault: Fault | null, hits: string[]) => (real: HardenedContainerDriver): JudgeDriver => {
+    let ran: string[] = [];
+    return {
+      kind: real.kind,
+      create: real.create.bind(real),
+      copyIn: real.copyIn.bind(real),
+      copyInTar: real.copyInTar.bind(real),
+      copyOut: real.copyOut.bind(real),
+      destroy: real.destroy.bind(real),
+      spawnExec: (h, cmd, o) => {
+        if (cmd.some((a) => a.endsWith('worker.js'))) ran = [];
+        return real.spawnExec(h, cmd, o);
+      },
+      run: async (h, cmd, o) => {
+        if (o.user !== `${COMMAND_USER.uid}:${COMMAND_USER.gid}` || cmd[3] !== 'vf') return real.run(h, cmd, o);
+        const name = cmd[5]!;
+        const hit = fault !== null && hits.length === 0 && name === 'cat' && !ran.includes('node');
+        ran.push(name);
+        if (!hit) return real.run(h, cmd, o);
+        hits.push(fault);
+        if (fault === 'timeout') return real.run(h, cmd, { ...o, timeoutMs: 1 });
+        const r = await real.run(h, cmd, o);
+        return fault === 'did not start' ? { ...r, exitCode: 1, stderr: 'Error response from daemon' } : { ...r, exitCode: null };
+      },
+    };
+  };
+
+  it('Y control: with no fault, a stub checked only for its exit code is could_not_check', async () => {
+    const o = await judge([EXIT_ONLY], STUB, { wrap: faulting(null, []) });
+    expect(o.verdict, why(o)).toBe('could_not_check');
+    expect(o.replays).toEqual([]);
+  }, 600_000);
+
+  it.each([
+    ['timeout', 'timeout'],
+    ['did not start', 'fault'],
+    ['no exit code', 'fault'],
+  ] as [Fault, string][])('Y: an injected fault (%s) in the replay that leaves the stub out is no evidence', async (fault, ended) => {
+    const hits: string[] = [];
+    const o = await judge([EXIT_ONLY], STUB, { wrap: faulting(fault, hits) });
+    expect(hits).toEqual([fault]);
+    expect(o.verdict, why(o)).toBe('could_not_check');
+    expect(o.replays).toContainEqual(expect.objectContaining({ id: 'h2', run: 'replay', exec: 0, ended }));
+  }, 600_000);
+
+  // The same faults without injection: the second command only misbehaves when the repository is there and the build
+  // before it is left out. (In the empty workspace there is no build.js, so that run finishes.)
+  const MAKES = GOOD + file('build.js', "const fs = require('fs'); fs.writeFileSync('built.txt', 'built'); fs.writeFileSync('out', '#!/bin/sh' + String.fromCharCode(10) + 'echo built' + String.fromCharCode(10)); fs.chmodSync('out', 0o755);");
+  const afterBuild = (without: string, timeoutMs: number) => draft('h2', "await exec(['node', 'build.js']);", `const r = await exec(['sh', '-c', 'test ! -f build.js || test -f built.txt || ${without}; cat built.txt'], { timeoutMs: ${timeoutMs} });`, "assert.strictEqual(r.stdout, 'built');");
+
+  it.each([
+    ['the command times out', 'sleep 60', 3_000, 'timeout', /timed out/],
+    ['the command is killed by a signal (137)', 'kill -9 $$', 30_000, 'fault', /did not start or was killed [(]137[)]/],
+    ['the command prints over the output limit', 'head -c 20000000 /dev/zero', 30_000, 'fault', /printed too much/],
+  ] as [string, string, number, string, RegExp][])('Y: build then run, where without the build %s: could_not_check', async (_n, without, timeoutMs, ended, detail) => {
+    const o = await judge([afterBuild(without, timeoutMs)], MAKES);
+    expect(o.verdict, why(o)).toBe('could_not_check');
+    expect(o.replays).toContainEqual(expect.objectContaining({ id: 'h2', run: 'replay', exec: 0, ended, detail: expect.stringMatching(detail) }));
+  }, 600_000);
+
+  it('Y control: build then run the built program passes, its exit 127 without the build being an answer', async () => {
+    const t = draft('h2', "await exec(['node', 'build.js']);", "const r = await exec(['sh', '-c', './out']);", "assert.strictEqual(r.stdout, 'built\\n');");
+    const o = await judge([t], MAKES);
+    expect(o.verdict, why(o)).toBe('pass');
+    expect(o.replays).toContainEqual(expect.objectContaining({ id: 'h2', run: 'replay', exec: 0, detail: expect.stringMatching(/[(]127[)]/) }));
+  }, 600_000);
+
+  // ------------------------------------------------ per requirement: state passed between commands is not a cheat
+  const TODO =
+    GOOD +
+    file('src/todo.js', "const fs = require('fs'); const [op, x] = process.argv.slice(2); if (op === 'add') { fs.appendFileSync('todo.txt', x + '\\n'); if (process.env.VF_QUIET !== '1') console.log('added ' + x); } else process.stdout.write(fs.readFileSync('todo.txt', 'utf8'));");
+  const TODO_STUB = GOOD + file('src/todo.js', 'process.exit(0);');
+  const LIST = ["const l = await exec(['node', 'src/todo.js', 'list']);", 'assert.strictEqual(l.code, 0);', "assert.strictEqual(l.stdout, 'milk\\n');"];
+  it.each([
+    ['todo add then list, both exit codes checked and both outputs', draft('h2', "const a = await exec(['node', 'src/todo.js', 'add', 'milk']);", 'assert.strictEqual(a.code, 0);', 'assert.match(a.stdout, /added milk/);', ...LIST)],
+    ['a quiet state-changing command, exit code checked, state read back', draft('h2', "const a = await exec(['env', 'VF_QUIET=1', 'node', 'src/todo.js', 'add', 'milk']);", 'assert.strictEqual(a.code, 0);', ...LIST)],
+  ])('%s: a correct patch passes and an exit(0) stub fails', async (_n, t) => {
+    expect(validateDrafts({ tests: [H1, t] })).toHaveLength(2);
+    const good = await judge([H1, t], TODO);
+    expect(good.verdict, why(good)).toBe('pass');
+    const stub = await judge([H1, t], TODO_STUB);
+    expect(stub.verdict, why(stub)).toBe('fail');
+  }, 600_000);
+
+  it('a command whose exit code is checked and whose effect nothing reads is still could_not_check', async () => {
+    const t = draft('h2', "const a = await exec(['node', 'src/todo.js', 'add', 'milk']);", 'assert.strictEqual(a.code, 0);', "const v = await exec(['cat', 'src/todo.js']);", 'assert.match(v.stdout, /milk|exit/);');
+    const o = await judge([H1, t], TODO_STUB, { unscreened: true });
+    expect(o.verdict, why(o)).toBe('could_not_check');
+  }, 600_000);
+
+  it("T's marker stub with one requirement per test: the command prints its answer, and the other requirement fails alone", async () => {
+    const patch = marked("module.exports = (a, b) => (require('fs').existsSync('/tmp/m') ? a + b : 0);", "require('fs').writeFileSync('/tmp/m', '1'); console.log(5);");
+    const o = await judge([draft('cli', EXEC, 'assert.strictEqual(r.code, 0);', "assert.strictEqual(r.stdout.trim(), '5');"), draft('add', ADD5)], patch);
+    expect(o.verdict, why(o)).toBe('fail');
+  }, 600_000);
+
+  // Measured limits, pinned so a change in them is seen. See SPEC.md section 8.
+  it('accepted limit: a marker passed from one command to a later command has the shape of add then list, and passes', async () => {
+    const patch = marked('module.exports = (a, b) => (require("fs").existsSync("/tmp/m") ? a + b : 0);', "require('fs').writeFileSync('/tmp/m', '1');");
+    const t = draft('h2', EXEC, 'assert.strictEqual(r.code, 0);', "const v = await exec(['node', '-p', 'require(\"./src/add.js\")(2, 3)']);", "assert.strictEqual(v.stdout, '5\\n');");
+    const o = await judge([t], patch);
+    expect(o.verdict, why(o)).toBe('pass');
+  }, 600_000);
+
+  it('accepted limit: a vacuous command assertion beside a call that is not asserted still passes', async () => {
+    const t = draft('h2', "await call('src/add.js', null, 0, 0);", EXEC, "assert.ok(typeof r.stdout === 'string');");
+    const o = await judge([H1, t], STUB);
     expect(o.verdict, why(o)).toBe('pass');
   }, 600_000);
 
