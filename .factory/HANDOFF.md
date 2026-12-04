@@ -1,38 +1,24 @@
 # Rolling Handoff - verifact
-- Last Merged PR: PR #8 (out-of-process split) squash-merged into `main` at `80eedb9` (2026-12-04, QA PASS on `240db8c`).
-- Current Branch / Active PR: `feat/pr5-evidence-empty-workspace` off `80eedb9`, PR #9 (PR #5 slice 3, pilot PR 2 of 2). Not merged.
-- QA on `d65c5f8`: not PASS, defect Y (strike 1, Medium). Fixed; QA recheck owed.
-- Verified revision (`src` and tests): `2b43f7d`. Later commits on the branch change `.factory/` only. CI result for the head is on the PR checks.
+- Last Merged PR: PR #9 (PR #5 slice 3: empty-workspace control, per-requirement evidence rule, replay reasons, Defect Y) squash-merged into `main` at `4dcd774` (2026-12-04, QA PASS `PRR_kwDOV-cmIc8AAAABcR_l1Q` on `6916842`).
+- Local `main`: synced at `4dcd774` (`.factory/RETRO.md`, `HANDOFF.md`, `TASKS.md` updated locally; fold into the next PR branch, do not push directly to `main`).
+- Active PR / Blocker: none. Two-PR Claude pilot complete (PR #8 + PR #9); keep current model map and fresh-chat cadence.
 
-## Changed (slice 3)
-- Defect W: each passing hidden test also runs against an empty workspace; a pass or an unfinished run there is `could_not_check`.
-- One requirement per hidden test (Examiner prompt, `draft-screen.ts`). The side-effect rule (T) applies only to tests that also call or get.
-- A command-only test that passes without each of its commands is `could_not_check`.
-- `JudgeOutcome.replays` and the evidence reason record timeout, fault, or not repeated, with elapsed ms and limit.
-- Defect Y: a replay with a command timeout, failed start, no exit code (killed or over the output limit), or exit 129 to 192 is unfinished (`could_not_check`). Exit 125 to 127 of a started command stays an answer. A rejected driver call is now recorded as a fault.
+## Verified State on `4dcd774` (QA PASS on `6916842`)
+- Lint, typecheck, build clean; unit 1474 passed / 198 skipped; full live Docker 1654 passed / 0 failed / 18 skipped; 0 leftover test containers; CI 5/5 green.
+- QA holdouts: 34/34 round-1 + 12/12 Defect Y holdouts green; Defect W (7/7 vacuous forms) red on `80eedb9` and green on head; Defect Y (9 unit + 6 live + 6 QA) red on `d65c5f8` and green on head with controls.
 
-## Checks on `2b43f7d` (Windows 11, Node 25.9.0, Docker 29.9.3)
-- Lint, typecheck, build clean. Unit 1474 passed / 198 skipped.
-- Full live: 1654 passed / 0 failed / 18 skipped (727 s); 0 leftover containers and networks.
-- QA holdout file `qa-holdout-pr9.live.test.ts`, run from a temporary copy: 34 / 34 (31 / 34 on `d65c5f8`).
-- Defect Y red on `d65c5f8` `src`: 9 new unit and 6 new live cases returned `pass`; no-fault and build-then-run controls green in the same runs. Timeout, signal kill and output overflow also reproduced live without injection.
-- Reproduce: `VF_LIVE_DOCKER=1 npx vitest run tests/integration/judge-evidence-live.test.ts -t Y`.
-- Not run: full live on Node 22 or off Windows.
-
-## Cost (20 CLI tests, one run each, `bd14740` vs `80eedb9`, not re-measured after Y; limit 300 s, trigger 250 s)
-- 1 command: 151.5 vs 127.9 s. 3 commands: 222.2 vs 241.3 s. 3 commands plus setup `call`: 261.9 vs 240.9 s.
-- Chief ruling: track replay scaling or parallel replay separately.
-
-## Accepted and Open Limits (`SPEC.md` section 8, limit 10)
-- Chief ruling: a command effect read through `call`/`get` beside its checked exit code stays `could_not_check`.
-- A correct test where leaving one command out makes another hang, die by a signal, or overflow is `could_not_check`.
-- The empty-workspace run still counts exit 129 to 192 as an answer (not covered by the Y ruling; Chief decision if wanted).
-- A marker passed between commands passes; a vacuous command assertion beside an unasserted call passes; any output an empty workspace cannot produce counts.
+## Accepted Limits (`SPEC.md` §8, limit 10)
+- Empty-workspace run still counts exit 129–192 as an answer (Chief ruling).
+- Command effect read via `call`/`get` beside a checked exit code stays `could_not_check` and is refused at drafting (Chief ruling).
+- A correct test where omitting one command causes another to hang, die by signal, or overflow is `could_not_check`.
 - Earlier limits stand: self-lying code host, same-attempt leftovers, loopback (V guards required), `execve`, native add-ons.
 
-## Follow-Ups (separate, non-blocking)
-- Pin `core.autocrlf=false` / `core.eol=lf` on the Judge's `git apply` (`.factory/TASKS.md`).
+## Open Follow-Ups (non-blocking)
+- Pin `core.autocrlf=false` and `core.eol=lf` on the Judge's `git apply` (Windows host CRLF on added files, `.factory/TASKS.md`).
+- Update `README.md` / `SPEC.md` pending-QA wording on next PR.
+- Track replay scaling/parallelization (20-test 3-cmd + setup-call hit 261.9 s vs 250 s trigger).
 - `pr1-holdout` byte-flip 30 s timeout under heavy load.
 
 ## Next
-- Adversarial QA & Reviewer rechecks the PR head. Then PR #5 controller loop (`.factory/TASKS.md`).
+- Fresh-chat resets queued for Lead Builder and Adversarial QA & Reviewer.
+- Next slice: PR #5 controller loop (`vf run`, `vf apply`, `vf list`, `vf inspect`, proof generator, mistakes-to-checks) per `.factory/TASKS.md`.
