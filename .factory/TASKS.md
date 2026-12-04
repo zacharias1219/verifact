@@ -80,7 +80,13 @@ Every slice follows strict TDD (write failing tests first, verify failure, imple
 - **Replay reasons:** `JudgeOutcome.replays` records timeout, fault, or not repeated, with elapsed time and limit. No limit was changed.
 
 ### Follow-up (separate, non-blocking, not in PR #9): patched line endings
-- On a Windows host with system `core.autocrlf=true`, the Judge's `git apply` writes a newly added patched file with CRLF (QA confirmed it inside a live Judge room). Pin `core.autocrlf=false` and `core.eol=lf` on that call, with a red-on-base test; check modified files too (QA checked only an added file).
+- **Status (2026-12-05):** done in PR #10 (`3647919`, proved red on `4dcd774` for added and modified files).
+
+### PR #5 slice 4: controller loop, proof generator, mistakes-to-checks
+- **Branch:** `feat/pr5-controller-proof-mistakes` off `4dcd774` (merged and deleted).
+- **Status (2026-12-05):** done. PR #10 passed QA on `4d3e5a4` (0 strikes) and auto-merged into `main` at `3647919`.
+- **Non-blocking follow-ups routed to PR #6:** N1 (`src/risk/risk-classifier.ts` line 76 whitespace separator for sensitive filenames with spaces), N2 (Builder timeout reporting timeout instead of `$2.50` cap), N3 (clean temp export dir on Ctrl+C).
+- **Separate tracked follow-ups:** PR #2 host credential proxy inspecting/rejecting direct API web-search/fetch tool payloads; N4 fail-fast on non-TTY before Examiner; dev-only `cross-spawn` lint advisory.
 
 ## PR #6: 11 Automated TDD Attack Tests (`vf attacks`), Golden Eval Benchmark Suite & Showcase Kit
 - **Branch:** `feat/pr6-attacks-evals-showcase`

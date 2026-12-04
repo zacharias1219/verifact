@@ -45,3 +45,10 @@
 ### Promoted to Shared Standards (Layer 1 auto-apply, `coding-standards.md`)
 1. **Rule 10 (`[earned: verifact, 2026-12-04]`):** In fail-closed verification, security, or judging paths, keep infrastructure/runner faults (timeouts, failed starts, signal kills, output overflows, rejected driver calls) distinct from domain failures and propagate completion status explicitly so an unfinished run never counts as positive evidence. (Pre-fix: `d65c5f8` returned `pass` on 9 unit, 6 live, and 6 QA holdout injected-fault cases; fixed `6916842`/`4dcd774` returned `could_not_check` on all with no-fault and build-then-run controls green.)
 2. **No Layer 3/4 changes proposed.**
+
+## Milestone Retro: PR #10 (PR #5 Controller Loop, Proof Generator & Mistakes-to-Checks, auto-merged `3647919`, 2026-12-05)
+- **PR / Revision:** PR #10 (`feat/pr5-controller-proof-mistakes`, head `4d3e5a4`, auto-merged to `main` at `3647919`, base `4dcd774`). First autonomous merge under the 2026-12-05 chief-led charter.
+- **Outcome:** `VERDICT: PASS` on first QA pass (**0 strikes**, 0 blocking defects), CI 5/5 green, full live Docker 1734/1734, independent QA 35/35 unit + 14/14 Docker holdouts, Low/Normal/High user journey, real Ctrl+C, and browser proof-page check clean, 0 leftover containers.
+- **Cost & Friction:** 0 Claude quota exhaustions; 0 owner prompts needed for QA dispatch or merge; 3 early Builder unit runs hit 30 s timeouts on 13% battery (clean on mains power). Token usage `unknown`.
+- **Anti-Bloat Verdict:** Clean first-pass run — no new global `coding-standards.md` rule added (10/35 active). Small non-blocking QA findings (N1 filename-space risk separator, N2 timeout-vs-spend message, N3 Ctrl+C temp cleanup) routed into PR #6; pre-existing PR #2 proxy payload-inspection gap tracked separately in `TASKS.md`.
+- **Evidence:** `Shared/Divisions/portfolio-projects/qa-attacks/verifact-pr10/EVIDENCE.md`.
