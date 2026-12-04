@@ -207,6 +207,20 @@ export class HardenedContainerDriver implements RoomDriver {
   }
 
   /**
+   * `docker cp <room>:<path> -`: a room tree as a tar stream, so an untrusted tree is parsed and checked in memory
+   * before anything touches the host filesystem (links, odd names, and case collisions stay visible).
+   */
+  async copyOutTar(handle: RoomHandle, roomSrc: string, maxBytes: number): Promise<Buffer> {
+    assertLive(handle);
+    assertSafeRoomPath(roomSrc);
+    const args = ['cp', `${handle.id}:${roomSrc}`, '-'];
+    assertNoForbiddenDockerArgs(args);
+    const r = await this.runner('docker', args, { timeoutMs: this.timeoutMs, binary: true, maxOutputBytes: maxBytes });
+    if (r.code !== 0 || !r.stdoutBytes) throw new VfError(`docker cp (export) failed: ${r.stderr.trim().split('\n')[0] ?? ''}`);
+    return r.stdoutBytes;
+  }
+
+  /**
    * Stream a host-built tar into the room with `docker cp -a -`, so the archive's uid/gid and modes are
    * applied by the daemon. This is how the Judge gets root-only and runner_app-owned trees under
    * `--cap-drop=ALL`, where nothing inside the room can chown.

@@ -65,6 +65,16 @@
 - **Mistakes-to-Checks Promotion & Stale Flagger:**
   - After 2 failures on a task or a user-reported slip, the controller drafts a candidate check into `pending-checks/` for explicit user approval (`vf inspect` / `vf run` review prompt) and flags checks that have not caught a failure in 20+ consecutive runs.
 
+- **Controller Rules (PR #5, built):**
+  - Approvals (hidden tests, High-risk patch, candidate checks) need an interactive terminal. Without one nothing is approved and no run can pass. The hidden-test prompt shows the Examiner warnings and the rejected drafts.
+  - One proxy serves a whole task, so the spend ceiling covers the Examiner and every attempt. It is checked before each model room.
+  - A Builder timeout or failure uses up an attempt. A retry starts from the previous attempt's files. The verdict is about the last candidate patch; a run that never judged one is `could_not_check`.
+  - Visible checks are read from `checks/checks.json` (`{"version":1,"checks":[{"id","requirementLabel","command"}]}`); a malformed file stops the run.
+  - The signed record lists `task.json`, `patch.diff`, `judge-logs.json`, `proof.md` and `proof.html` by SHA-256, and holds `suiteDigest` and the visible-check digest.
+  - `vf apply` requires a verified `pass` and a `HEAD` equal to the starting commit. It follows the work tree's line-ending settings and runs no hooks. The Judge applies the same patch byte for byte, whatever the host Git configuration says.
+  - Candidate checks: a hidden test that failed with exit code 1 in two or more Judge runs of one task. The "user-reported slip" trigger is not built.
+  - A pluggable adapter interface exists for other agents; Claude Code is the only adapter.
+
 ## 5. CLI Command Surface (`vf`)
 1. `vf doctor`: Verify local Docker engine, room isolation prerequisites, Claude Code CLI adapter, and host signing key access.
 2. `vf prove`: Run the 7 Step 0 throwaway proofs and emit a signed platform readiness report.
@@ -127,4 +137,8 @@ Known and accepted black-box limits:
     - **Fails a correct patch:** a command's effect read through `call` or `get` in a test that also checks that command's exit code. It has the same shape as defect T's marker (a command that exits 0 and a call that depends on what it left), so the draft screen refuses it and the Judge returns `could_not_check`. Write it without the exit code check, or read the state back with a command. Also: a requirement that holds in an empty repository too, such as a file being gone from a listing, and a test in which leaving one command out makes another hang, die by a signal, or print past the output limit.
     - **Replay reasons:** the Judge outcome lists in `replays` each further run that did not finish or in which a command failed (empty workspace or replay; a 125 to 127 answer is listed even when the run passes), with `timeout`, `fault`, or `not_repeated`, the elapsed time, and the limit. It stays on the host.
 
-Independent QA judged limit 10 on `d65c5f8` and found defect Y; QA has not yet rechecked the fix. Its open work is tracked in `HANDOFF.md` and `TASKS.md`.
+Independent QA found defect Y in limit 10 on `d65c5f8` and passed the fix on `6916842`; PR #9 is merged into `main` as `4dcd774`.
+
+11. **Egress through the model provider (open, from PR #2).** The credential proxy limits hosts and does not inspect request bodies, so a process in a Builder or Examiner room holding the session token could ask the provider to run server-side web search or web fetch tools. The `vf run` agent command disables those tools; a direct API call is not stopped. Found by reading the code; not measured.
+
+12. **Real model unverified.** The Claude Code binary, the rooms and the proxy are exercised against a scripted stand-in for the model API (`npm run journey`). No call to a real model has been made.

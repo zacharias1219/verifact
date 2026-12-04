@@ -41,7 +41,10 @@ Located outside the repository at `%LOCALAPPDATA%\VeriFact\projects\<repo-id>\` 
   - `patch.diff` (vetted patch extracted from Builder room)
   - `record.json` (canonical verdict payload with SHA-256 digests of commit, patch, checks, hidden tests, stdout/stderr, risk, cost, attempts)
   - `record.sig` (detached base64 Ed25519 signature)
+  - `judge-logs.json` (Judge output of each judged attempt; host only)
   - `proof.md` and `proof.html` (1-page human verification reports)
+
+Controller modules: `src/controller/` (the `vf run` loop and approval prompts), `src/agents/` (adapter interface, Claude Code image and commands), `src/builder/` (one Builder attempt in a fresh room), `src/git/patch.ts` (the patch is computed on the host from the files copied out), `src/git/apply.ts` (byte-exact apply), `src/proof/`, `src/mistakes/`, `src/records/task-record.ts`.
 
 ## 3. Room Driver Contract & Hardening
 - **`RoomDriver` Interface (`src/rooms/types.ts`):**
@@ -62,5 +65,5 @@ Located outside the repository at `%LOCALAPPDATA%\VeriFact\projects\<repo-id>\` 
 
 ## 4. Security & Fail-Closed Invariants
 1. **No Self-Grading:** Verdict is computed strictly by parsing `verdict.json` exit codes and test counts from the Judge room. Any missing check, count mismatch, timeout, or crash produces `verdict: "could_not_check"`.
-2. **Zero Code Execution on Host:** The host controller never executes code, hooks, or tests from the Builder's patch. `vf apply` uses `git apply --check` and `git apply` with `--no-verify` on hooks only after signature and `verdict === "pass"` verification.
+2. **Zero Code Execution on Host:** The host controller never executes code, hooks, or tests from the Builder's patch. `vf apply` runs `git apply --check` and `git apply` with hooks disabled, only after the signature and `verdict === "pass"` are verified.
 3. **11 Safety Rules -> 11 Deterministic Attack Fixtures:** Located in `src/attacks/`, testing each of the 11 rules in lines 80-103 of the design specification against both an intentionally unguarded mock and the real hardened controller.

@@ -40,6 +40,7 @@ Every slice follows strict TDD (write failing tests first, verify failure, imple
 
 ## PR #5: End-to-End Controller Loop (`vf run`, `vf apply`, `vf list`, `vf inspect`), Proof Generator & Mistakes-to-Checks
 - **Branch:** `feat/pr5-controller-proof-mistakes`
+- **Status (2026-12-05):** PR #10 open, awaiting independent QA; not merged. Full live suite on `22d94c8`: 1734 passed, 18 skipped, 0 failed. Unit-only reruns on a slow host had timing failures (details and next action in `HANDOFF.md`). The line-ending follow-up below is built in this PR. Not built here: visible checks through the harness, Python judge image, digest-pinned images, replay scaling, `vf attacks`.
 - **Depends on:** PR #4
 - **Deliverables:**
   - Full 8-step `vf run "<task>"` controller loop integrating Claude Code CLI adapter (`src/agents/claude-code.ts`) and pluggable adapter interface for Codex, with hard 3-attempt, 10m Builder, 5m Judge, and `$2.50` cost circuit breakers.
@@ -70,8 +71,8 @@ Every slice follows strict TDD (write failing tests first, verify failure, imple
 - **Unit runner, `tests/unit/debugger-attacks.test.ts`:** the four patches that use `process.ppid` are told the code host's id by a preload. Assertions are unchanged. This models a process of the code host's uid and says nothing about a Judge command (QA: acceptable). What a command leaves running now ends with the code host, and the run waits for it: Windows CI failed once removing a directory under such a process (the race reproduces on `31389ba`). QA then found Windows refusing the removal for some milliseconds after that wait (strike 1, test code): a retry of 500 ms was added on `EPERM` (Node 24 and 25) and `EBUSY` (Node 22). A loaded copy then outlasted it (QA, strike 2): the retry is now 5 s at most, and a run also waits for the code host and harness to close. The wait for command processes is still proven by the still-running check, since the longer retry would hide its absence from the removal.
 
 ### PR #5 slice 3: per-requirement evidence rule, empty-workspace control, replay reasons
-- **Branch:** `feat/pr5-evidence-empty-workspace` off `80eedb9`.
-- **Status (2026-12-04):** open as PR #9. QA on `d65c5f8`: not PASS, defect Y (strike 1, Medium). Fixed; QA recheck owed. Revision and checks are in `HANDOFF.md`.
+- **Branch:** `feat/pr5-evidence-empty-workspace` off `80eedb9` (merged and deleted).
+- **Status (2026-12-04):** done. PR #9 passed QA on `6916842` (`PRR_kwDOV-cmIc8AAAABcR_l1Q`) and is squash-merged into `main` at `4dcd774`. No active PR or blocker. Checks and next slice are in `HANDOFF.md`.
 - **Defect Y (strike 1):** a replay in which a command faulted counted as evidence, so a run could pass while `replays` logged the unfinished replay. A timeout, a failed start, no exit code (killed or over the output limit) and exit codes 129 to 192 now leave a replay unfinished (`could_not_check`); 125 to 127 stay an answer (Chief ruling).
 - **Defect W (strike 1):** every passing hidden test also runs against an empty workspace; a pass there, or a run that does not finish there, is `could_not_check`. A test that only runs commands and passes without each of them is `could_not_check` too. Live tests cover the seven vacuous forms with a same-run control, red on `80eedb9`.
 - **Per requirement:** one requirement per hidden test, in the Examiner prompt and `draft-screen.ts`. The old side-effect rule (T) now applies only to a test that also calls or gets; command-only tests pass state between commands (quiet command read back, todo `add` then `list`).

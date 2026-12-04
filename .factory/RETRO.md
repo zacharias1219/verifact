@@ -24,3 +24,24 @@
 1. **Rule 8 extension (`[earned: verifact, 2026-12-04]`):** Windows tests spawning processes in temp folders must await every child in `finally`, retry temp-folder removal on both `EPERM` (Node 24/25) and `EBUSY` (Node 22) with a generous bounded window (~5 s), and verify timing fixes under live load across CI Node majors. (Pre-fix: `35840ec`/`6c897c2`/`23620bf`/`445bfbd` failed; fixed `240db8c` passed 120/120 Builder and 80/80 QA copies under live load.)
 2. **Rule 9 (`[earned: verifact, 2026-12-04]`):** When adding or moving a security/isolation boundary, prove each security test fails on the pre-fix or unguarded base with a same-run control so tests cannot stay green vacuously. (Pre-fix: `1adf381` V parent-signal cases stayed green with guards removed; fixed `6c897c2`/`240db8c` relabeled `ppid=0` and added red-on-base denial test + same-run control.)
 3. **No Layer 3/4 changes proposed:** Pilot is at PR 1 of 2; keep current model map and single-worker cadence until PR 2 completes.
+
+## Milestone Retro: PR #9 (Evidence Rule, Empty-Workspace Control & Defect Y, merged `4dcd774`, 2026-12-04)
+
+### Two-PR Pilot Record (PR 2 of 2 — Pilot Complete)
+- **PR / Revision:** PR #9 (`feat/pr5-evidence-empty-workspace`, head `6916842`, merged to `main` at `4dcd774`, base `80eedb9`).
+- **Agents & Models:** Portfolio Chief (Gemini 4 Neon medium), Lead Builder (Claude Sonnet 5.5 high, fresh chat), Adversarial QA & Reviewer (Claude Sonnet 5.5 high, fresh chat). Red Team Attacker & Release/Infra on demand only.
+- **Outcome:** `VERDICT: PASS` (GitHub review `PRR_kwDOV-cmIc8AAAABcR_l1Q`), full live Docker 1654/1654 (0 failed, 18 skipped), 34/34 round-1 QA holdouts + 12/12 Defect Y holdouts, 0 leftover containers, CI 5/5 green.
+- **Attempts / Strikes:** 1 QA strike (**Defect Y**, Medium, pre-existing on `80eedb9`: replay infrastructure fault counted as `exec_failed` evidence, allowing `pass` while logging an unfinished replay). Closed on first fix loop (`6916842`).
+- **PR #8 Layer 1 Verification on PR #9:** **0** Windows temp-dir cleanup strikes (Rule 8 held; down from 2 on PR #8) and **0** vacuous security-test passes (Rule 9 held; both Builder and QA proved red-on-base with same-run controls on Defects W and Y).
+- **Friction & Cost:** 0 Claude quota exhaustions across both pilot PRs; ~1–2 min owner review at merge gate; token usage `unknown`.
+- **Two-PR Pilot Verdict:** Keep current 1 Dec Claude Sonnet 5.5 high + fresh-chat + independent defensive QA setup and single-worker cadence. No model retiering or parallel-worker expansion proposed.
+- **Evidence:** `Shared/Divisions/portfolio-projects/qa-attacks/verifact-pr9/EVIDENCE.md`, `.factory/TRACE-LOG.jsonl` (lines 34–36).
+
+### Repo-Specific Learnings (kept in VeriFact)
+1. **Windows `core.autocrlf=true` in Judge `git apply`:** Newly added patched files get CRLF inside the Judge room on Windows hosts with system `autocrlf=true`; tracked as a non-blocking follow-up in `TASKS.md` (pin `core.autocrlf=false` and `core.eol=lf`).
+2. **Replay latency budget:** 20-test 3-command + setup-call run measured 261.9 s vs 250 s trigger (limit 300 s); tracked separately for replay scaling/parallelization.
+3. **Next planned work:** PR #5 controller loop (`vf run`, `vf apply`, `vf list`, `vf inspect`, proof generator, mistakes-to-checks) + small `git apply` LF-pinning fix and README status cleanup.
+
+### Promoted to Shared Standards (Layer 1 auto-apply, `coding-standards.md`)
+1. **Rule 10 (`[earned: verifact, 2026-12-04]`):** In fail-closed verification, security, or judging paths, keep infrastructure/runner faults (timeouts, failed starts, signal kills, output overflows, rejected driver calls) distinct from domain failures and propagate completion status explicitly so an unfinished run never counts as positive evidence. (Pre-fix: `d65c5f8` returned `pass` on 9 unit, 6 live, and 6 QA holdout injected-fault cases; fixed `6916842`/`4dcd774` returned `could_not_check` on all with no-fault and build-then-run controls green.)
+2. **No Layer 3/4 changes proposed.**

@@ -1,9 +1,16 @@
+import type { AgentAdapter } from '../agents/types.js';
 import { proveCommand } from '../commands/prove.js';
+import type { Ask } from '../controller/approval.js';
 import { VfError } from '../errors.js';
+import type { CredentialProxyOptions } from '../proxy/credential-proxy.js';
 import type { HostContext } from '../store/host-store.js';
 import type { CommandRunner } from '../util/exec.js';
 import { doctorCommand } from './doctor.js';
+import { applyCommand } from './apply.js';
 import { initCommand } from './init.js';
+import { inspectCommand } from './inspect.js';
+import { listCommand } from './list.js';
+import { runTaskCommand } from './run.js';
 import { verifyCommand } from './verify.js';
 
 export const VERSION = '0.1.0';
@@ -14,14 +21,19 @@ export interface CliContext extends HostContext {
   runner: CommandRunner;
   out: (line: string) => void;
   err: (line: string) => void;
+  /** Present only with an interactive terminal. Without it every approval gate stays closed. */
+  ask?: Ask;
+  /** Set by the test and journey harnesses only; `bin/vf.ts` never sets it and no environment variable reaches it. */
+  services?: {
+    agent?: AgentAdapter;
+    /** Model API the credential proxy forwards to (a local stand-in). */
+    modelUpstream?: NonNullable<CredentialProxyOptions['upstream']>;
+    roomLabels?: Record<string, string>;
+  };
 }
 
 /** Commands planned in later PR slices; they exit 2 so scripts never mistake them for success. */
 const STUBS: Record<string, { usage: string; summary: string; pr: string }> = {
-  run: { usage: 'vf run "<task>"', summary: 'Run the full verified task loop', pr: 'PR #5' },
-  apply: { usage: 'vf apply <task-id>', summary: 'Apply a verified passing patch to the working tree', pr: 'PR #5' },
-  list: { usage: 'vf list', summary: 'List task history, risk, verdicts, attempts, and cost', pr: 'PR #5' },
-  inspect: { usage: 'vf inspect <task-id>', summary: 'Show proof details and pending check proposals', pr: 'PR #5' },
   attacks: { usage: 'vf attacks', summary: 'Run the 11 deterministic safety attack tests', pr: 'PR #6' },
 };
 
@@ -35,6 +47,10 @@ const HELP = [
   '  vf verify <task-id>   Verify the Ed25519 signature and SHA-256 digests of a task record bundle',
   '  vf doctor             Check Node, git, docker, claude, and key sealing readiness',
   '  vf prove              Run the 7 Step 0 sandbox isolation proofs and write a signed readiness record',
+  '  vf run "<task>"       Draft hidden tests for your approval, run the coding agent, judge the patch, write a signed proof',
+  '  vf apply <task-id>    Apply a verified passing patch to the working tree (no commit, merge, or push)',
+  '  vf list               List task history, risk, verdicts, attempts, and cost',
+  '  vf inspect <task-id>  Show the verified proof, candidate checks, and idle checks',
   ...Object.values(STUBS).map((s) => `  ${s.usage.padEnd(21)} ${s.summary} (planned: ${s.pr})`),
   '',
   'Options: -h, --help   -v, --version',
@@ -65,8 +81,16 @@ export async function main(argv: string[], baseCtx: CliContext): Promise<number>
         noArgs(command, rest);
         return await initCommand(ctx);
       case 'verify':
-        if (rest.length !== 1 || rest[0]!.startsWith('-')) throw new VfError('usage: vf verify <task-id>');
-        return await verifyCommand(rest[0]!, ctx);
+        return await verifyCommand(oneArg(rest, 'vf verify <task-id>'), ctx);
+      case 'run':
+        return await runTaskCommand(oneArg(rest, 'vf run "<task>"'), ctx);
+      case 'apply':
+        return await applyCommand(oneArg(rest, 'vf apply <task-id>'), ctx);
+      case 'inspect':
+        return await inspectCommand(oneArg(rest, 'vf inspect <task-id>'), ctx);
+      case 'list':
+        noArgs(command, rest);
+        return await listCommand(ctx);
       case 'doctor':
         noArgs(command, rest);
         return await doctorCommand(ctx);
@@ -85,6 +109,11 @@ export async function main(argv: string[], baseCtx: CliContext): Promise<number>
     ctx.err(e instanceof VfError ? `vf: ${e.message}` : `vf: unexpected error: ${(e as Error).message}`);
     return 1;
   }
+}
+
+function oneArg(rest: string[], usage: string): string {
+  if (rest.length !== 1 || rest[0]!.startsWith('-')) throw new VfError(`usage: ${usage}`);
+  return rest[0]!;
 }
 
 function noArgs(command: string, rest: string[]): void {

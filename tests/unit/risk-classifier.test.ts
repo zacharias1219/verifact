@@ -30,6 +30,12 @@ describe('parseUnifiedDiff', () => {
     expect(parseUnifiedDiff(d)[0]).toMatchObject({ oldPath: 'docs/my file é.md', newPath: 'docs/my file é.md' });
   });
 
+  it('drops the tab git appends to the ---/+++ lines of a path with a space', () => {
+    const d = ['diff --git a/docs/My Notes.md b/docs/My Notes.md', 'index 1111111..2222222 100644', '--- a/docs/My Notes.md\t', '+++ b/docs/My Notes.md\t', '@@ -0,0 +1 @@', '+x'].join('\n');
+    expect(parseUnifiedDiff(d)[0]).toMatchObject({ oldPath: 'docs/My Notes.md', newPath: 'docs/My Notes.md' });
+    expect(classifyPatch(d).level).toBe('Low');
+  });
+
   it('handles added and deleted files via /dev/null', () => {
     const add = ['diff --git a/n.txt b/n.txt', 'new file mode 100644', 'index 0000000..1111111', '--- /dev/null', '+++ b/n.txt', '@@ -0,0 +1 @@', '+hi'].join('\n');
     const del = ['diff --git a/g.txt b/g.txt', 'deleted file mode 100644', 'index 1111111..0000000', '--- a/g.txt', '+++ /dev/null', '@@ -1 +0,0 @@', '-bye'].join('\n');
