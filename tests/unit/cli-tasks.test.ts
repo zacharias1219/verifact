@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { CliContext } from '../../src/cli/main.js';
 import { main } from '../../src/cli/main.js';
 import { runTask } from '../../src/controller/run-task.js';
-import { removeTaskResources } from '../../src/controller/interrupt.js';
+import { closeRoomCreation, removeTaskResources } from '../../src/controller/interrupt.js';
 import { loadSigningKey } from '../../src/crypto/signer.js';
 import { listPending, loadStandingChecks } from '../../src/mistakes/mistakes.js';
 import { writeSignedRecord } from '../../src/records/record-bundle.js';
@@ -207,6 +207,29 @@ describe('vf run (fail-closed preconditions, no rooms)', () => {
 });
 
 describe('interrupt cleanup', () => {
+  it('closing room creation waits for a room still being created and refuses new ones', async () => {
+    let finish!: () => void;
+    const made: string[] = [];
+    const driver = {
+      create: async (name: string) => {
+        if (name === 'slow') await new Promise<void>((resolve) => (finish = resolve));
+        made.push(name);
+        return name;
+      },
+    };
+    const close = closeRoomCreation(driver);
+    const slow = driver.create('slow');
+    let closed = false;
+    const closing = close().then(() => (closed = true));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(closed).toBe(false);
+    await expect(driver.create('late')).rejects.toThrow(/interrupted/);
+    finish();
+    await closing;
+    expect(await slow).toBe('slow');
+    expect(made).toEqual(['slow']);
+  });
+
   it('removes every container and network labelled with the task, and nothing else', async () => {
     const calls: string[] = [];
     const runner: CommandRunner = async (_c, args) => {
