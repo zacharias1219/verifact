@@ -40,6 +40,7 @@ Every slice follows strict TDD (write failing tests first, verify failure, imple
 
 ## PR #5: End-to-End Controller Loop (`vf run`, `vf apply`, `vf list`, `vf inspect`), Proof Generator & Mistakes-to-Checks
 - **Branch:** `feat/pr5-controller-proof-mistakes`
+- **Status (2026-12-05):** PR #10 open, awaiting independent QA; not merged. Full live suite on `22d94c8`: 1734 passed, 18 skipped, 0 failed. Unit-only reruns on a slow host had timing failures (details and next action in `HANDOFF.md`). The line-ending follow-up below is built in this PR. Not built here: visible checks through the harness, Python judge image, digest-pinned images, replay scaling, `vf attacks`.
 - **Depends on:** PR #4
 - **Deliverables:**
   - Full 8-step `vf run "<task>"` controller loop integrating Claude Code CLI adapter (`src/agents/claude-code.ts`) and pluggable adapter interface for Codex, with hard 3-attempt, 10m Builder, 5m Judge, and `$2.50` cost circuit breakers.

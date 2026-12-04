@@ -1,24 +1,34 @@
 # Rolling Handoff - verifact
-- Last Merged PR: PR #9 (PR #5 slice 3: empty-workspace control, per-requirement evidence rule, replay reasons, Defect Y) squash-merged into `main` at `4dcd774` (2026-12-04, QA PASS `PRR_kwDOV-cmIc8AAAABcR_l1Q` on `6916842`).
-- Local `main`: synced at `4dcd774` (`.factory/RETRO.md`, `HANDOFF.md`, `TASKS.md` updated locally; fold into the next PR branch, do not push directly to `main`).
-- Active PR / Blocker: none. Two-PR Claude pilot complete (PR #8 + PR #9); keep current model map and fresh-chat cadence.
+- Active PR: #10 `feat/pr5-controller-proof-mistakes` off `main` `4dcd774` (controller loop). Open, not merged, awaiting Adversarial QA & Reviewer.
+- Last merged PR: PR #9 at `4dcd774` (QA PASS `PRR_kwDOV-cmIc8AAAABcR_l1Q` on `6916842`).
+- Blocker: none for review. Merge needs a QA verdict and Richard's merge gate.
 
-## Verified State on `4dcd774` (QA PASS on `6916842`)
-- Lint, typecheck, build clean; unit 1474 passed / 198 skipped; full live Docker 1654 passed / 0 failed / 18 skipped; 0 leftover test containers; CI 5/5 green.
-- QA holdouts: 34/34 round-1 + 12/12 Defect Y holdouts green; Defect W (7/7 vacuous forms) red on `80eedb9` and green on head; Defect Y (9 unit + 6 live + 6 QA) red on `d65c5f8` and green on head with controls.
+## Delivered in PR #10
+- `vf run` (Claude Code adapter, approval gates, 3 attempts / 10m / 5m / $2.50, redacted retries), `proof.md` + `proof.html` signed in `record.json` with `suiteDigest`.
+- `vf apply`, `vf list`, `vf inspect`, candidate checks (2+ assertion failures), idle-check flag (20 runs), `npm run journey`.
+- Fixed: Judge `git apply` line endings (3 cases red on `4dcd774`); diff parser trailing tab on paths with spaces.
 
-## Accepted Limits (`SPEC.md` §8, limit 10)
-- Empty-workspace run still counts exit 129–192 as an answer (Chief ruling).
-- Command effect read via `call`/`get` beside a checked exit code stays `could_not_check` and is refused at drafting (Chief ruling).
-- A correct test where omitting one command causes another to hang, die by signal, or overflow is `could_not_check`.
-- Earlier limits stand: self-lying code host, same-attempt leftovers, loopback (V guards required), `execve`, native add-ons.
+## Verification (Windows 11, Node 25.9.0, Docker 29.9.3; CI result is on the PR)
+- Lint, typecheck, build clean. Full live Docker suite on `22d94c8`: 1734 passed, 18 skipped, 0 failed; 0 containers and networks left.
+- `a6763b2` changes only test timeouts in 3 new files.
+- `npm run journey` passed on the `22d94c8` content: Low, Normal with retry, High refused and approved, candidate and standing check.
+- Installed `vf inspect` in a Windows pseudo console: `a` approved, Ctrl+C approved nothing.
+- Not green: unit-only runs after the live run had 3 to 5 failures on a slow host (battery 13% when sampled): 30 s timeouts and timing cases in `pr2-holdout` and `harness-runtime` (unchanged files). The last failing files passed with one worker (435 passed, 8 skipped).
+
+## QA Focus
+- `tests/holdout/pr1-holdout.test.ts`: stub-exit check moved from `vf run` to `vf attacks`.
+- Approval gates, spend cap, retry redaction, `vf apply` refusals, host patch extraction, interrupt cleanup.
+
+## Open Limits
+- No real model call made. macOS rooms unverified. Real signal interrupt of a live run unverified.
+- Proxy does not inspect request bodies: provider-side web tools are an egress route (from PR #2, code reading, `SPEC.md` §8 limit 11). Needs a Chief ruling on a follow-up.
+- Low risk can never pass (`SPEC.md` §4). "User-reported slip" trigger not built. Codex adapter not implemented.
+- Earlier limits stand (`SPEC.md` §8).
 
 ## Open Follow-Ups (non-blocking)
-- Pin `core.autocrlf=false` and `core.eol=lf` on the Judge's `git apply` (Windows host CRLF on added files, `.factory/TASKS.md`).
-- Update `README.md` / `SPEC.md` pending-QA wording on next PR.
-- Track replay scaling/parallelization (20-test 3-cmd + setup-call hit 261.9 s vs 250 s trigger).
-- `pr1-holdout` byte-flip 30 s timeout under heavy load.
+- Replay scaling/parallelization (261.9 s vs 250 s trigger on the 20-test case).
+- Load sensitivity of `pr1-holdout` and `record-bundle` byte-flip, DPAPI, and the two timing cases above.
+- Visible checks through the harness, Python judge image, digest-pinned images, Windows symlink patches.
 
 ## Next
-- Fresh-chat resets queued for Lead Builder and Adversarial QA & Reviewer.
-- Next slice: PR #5 controller loop (`vf run`, `vf apply`, `vf list`, `vf inspect`, proof generator, mistakes-to-checks) per `.factory/TASKS.md`.
+- Adversarial QA & Reviewer judges PR #10. Then PR #6 (`vf attacks`, evals) per `.factory/TASKS.md`.
