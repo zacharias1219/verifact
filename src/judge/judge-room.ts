@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { injectPreparedDependencies } from '../deps/dependency-prep.js';
 import type { CacheEntry } from '../deps/dependency-prep.js';
 import { VfError } from '../errors.js';
+import { applyPatchExact } from '../git/apply.js';
 import type { ApprovedSuite } from '../examiner/examiner-room.js';
 import { PREP_IMAGES } from '../rooms/images.js';
 import { assertSafeHostSource } from '../rooms/transfer.js';
@@ -275,10 +276,8 @@ export async function runJudge(o: {
     const ws = join(stage, 'workspace');
     cpSync(o.snapshotDir, ws, { recursive: true });
     if (o.patch !== null) {
-      const patchFile = join(stage, 'patch.diff');
-      writeFileSync(patchFile, o.patch);
-      const r = await o.runner('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', ws, 'apply', '--whitespace=nowarn', '--', patchFile], { timeoutMs: 120_000 });
-      if (r.code !== 0) return cnc(`patch did not apply: ${r.stderr.trim().split('\n')[0] ?? ''}`.slice(0, 300));
+      const r = await applyPatchExact({ runner: o.runner, dir: ws, patch: o.patch });
+      if (!r.ok) return cnc(`patch did not apply: ${r.reason}`.slice(0, 300));
     }
     assertSafeHostSource(ws);
 
