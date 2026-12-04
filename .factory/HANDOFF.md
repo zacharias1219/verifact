@@ -8,12 +8,11 @@
 - `vf apply`, `vf list`, `vf inspect`, candidate checks (2+ assertion failures), idle-check flag (20 runs), `npm run journey`.
 - Fixed: Judge `git apply` line endings (3 cases red on `4dcd774`); diff parser trailing tab on paths with spaces.
 
-## Verification (Windows 11, Node 25.9.0, Docker 29.9.3; CI result is on the PR)
-- Lint, typecheck, build clean. Full live Docker suite on `22d94c8`: 1734 passed, 18 skipped, 0 failed; 0 containers and networks left.
-- `a6763b2` changes only test timeouts in 3 new files.
-- `npm run journey` passed on the `22d94c8` content: Low, Normal with retry, High refused and approved, candidate and standing check.
-- Installed `vf inspect` in a Windows pseudo console: `a` approved, Ctrl+C approved nothing.
-- Not green: unit-only runs after the live run had 3 to 5 failures on a slow host (battery 13% when sampled): 30 s timeouts and timing cases in `pr2-holdout` and `harness-runtime` (unchanged files). The last failing files passed with one worker (435 passed, 8 skipped).
+## Verification (Windows 11, Node 25.9.0, Docker 29.9.3)
+- Code head : lint, typecheck, build clean; unit 1552 passed, 200 skipped, 0 failed;  passed (Low, Normal with retry, High refused and approved, candidate and standing check); 0 containers and networks left; CI 5/5 green.
+- Full live Docker suite on : 1734 passed, 18 skipped, 0 failed. Later commits change only 3 new test timeouts and docs.
+- Installed  in a Windows pseudo console:  approved, Ctrl+C approved nothing.
+- Flaky under host load (low battery): two earlier unit-only runs had 3 to 5 failures (30 s timeouts; timing cases in  and , files unchanged), and one more had 3 timeouts before the timeout change.
 
 ## QA Focus
 - `tests/holdout/pr1-holdout.test.ts`: stub-exit check moved from `vf run` to `vf attacks`.
