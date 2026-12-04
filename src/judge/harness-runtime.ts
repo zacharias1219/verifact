@@ -569,7 +569,8 @@ export const TEST_FAILURES: ReadonlySet<string> = new Set(['assertion_failed', '
  *   command's exit code: a marker left by a command that is checked for nothing else could otherwise carry the call
  *   (T). There, commands that passed alone are also left out together, so two of them cannot vouch for each other.
  * A test that only runs commands and passes without each of them proves nothing, whatever it asserts (W).
- * Fails closed: an unrepeatable test, a crash, a timeout, or a missing report counts as resting on exit codes.
+ * Fails closed: an unrepeatable test, a crash, a timeout, or a missing report counts as resting on exit codes. The caller
+ * reports a replay in which a command gave no answer that way too (Y).
  */
 export async function restsOnExitCodes(first: Pick<HarnessOutcome, 'calls' | 'exits' | 'outputs'>, replay: (control: ExecControl | null) => Promise<HarnessOutcome>): Promise<boolean> {
   if (first.exits.length === 0) return false;

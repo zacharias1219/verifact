@@ -453,6 +453,107 @@ describe('empty-workspace control and replay reasons', () => {
     expect(out.replays).toContainEqual(expect.objectContaining({ id: 'h2', run: 'empty_workspace', ended: 'timeout', detail: expect.stringMatching(/command node src\/add\.js: timed out/) }));
   });
 
+  // Defect Y: a further run in which a command gave no answer proves nothing, wherever the harness ended.
+  type Fault = 'timeout' | 'did not start' | 'no exit code' | 'the driver throws' | number;
+  const inject = (fault: Fault, marker: string): RoomExecResult => {
+    if (fault === 'timeout') return { exitCode: null, stdout: '', stderr: `${marker}\n`, timedOut: true };
+    if (fault === 'did not start') return { exitCode: 1, stdout: '', stderr: 'Error response from daemon', timedOut: false };
+    if (fault === 'no exit code') return { exitCode: null, stdout: '', stderr: `${marker}\n`, timedOut: false };
+    if (fault === 'the driver throws') throw new Error('docker client failed');
+    return { exitCode: fault, stdout: '', stderr: `${marker}\n`, timedOut: false };
+  };
+  /** Fake commands that know which commands already ran in the same attempt, and whether the repository is there. */
+  const scripted = (answer: (argv: string, ran: string[], there: boolean, marker: string) => RoomExecResult) => {
+    let ran: string[] = [];
+    const f = fakeJudge(undefined, {
+      command: async (cmd, marker) => {
+        const argv = cmd.join(' ');
+        const before = [...ran];
+        ran.push(argv);
+        return answer(argv, before, existsSync(join(f.root, 'workspace', 'src', 'add.js')), marker);
+      },
+    });
+    const real = f.driver.spawnExec.bind(f.driver);
+    f.driver.spawnExec = (h, cmd, o) => {
+      if (cmd.some((a) => a.endsWith('worker.js'))) ran = [];
+      return real(h, cmd, o);
+    };
+    return f;
+  };
+  const ok = (marker: string, stdout = ''): RoomExecResult => ({ exitCode: 0, stdout, stderr: `${marker}\n`, timedOut: false });
+  const gone = (marker: string, code = 1): RoomExecResult => ({ exitCode: code, stdout: '', stderr: `${marker}\n`, timedOut: false });
+
+  // A stub checked only for its exit code, beside honest output of a second command.
+  const EXIT_ONLY = "const r = await exec(['stub']); assert.strictEqual(r.code, 0); const v = await exec(['cat', 'src/add.js']); assert.match(v.stdout, /a [+] b/);";
+  /** `fault` hits `cat` once, in the first run of the repository that leaves the stub out. */
+  const exitOnly = (fault: Fault | null) => {
+    const hits: string[] = [];
+    const f = scripted((argv, ran, there, marker) => {
+      if (argv === 'stub') return ok(marker);
+      if (fault !== null && hits.length === 0 && there && !ran.includes('stub')) {
+        hits.push(argv);
+        return inject(fault, marker);
+      }
+      return there ? ok(marker, 'a + b') : gone(marker);
+    });
+    return { f, hits };
+  };
+
+  it('fault control: with no fault, a stub checked only for its exit code is could_not_check', async () => {
+    const out = await judge(withTest(EXIT_ONLY), exitOnly(null).f, CLI);
+    expect(out.verdict, out.reason).toBe('could_not_check');
+    expect(out.replays).toEqual([]);
+  });
+
+  it.each([
+    ['timeout', 'timeout'],
+    ['did not start', 'fault'],
+    ['no exit code', 'fault'],
+    ['the driver throws', 'fault'],
+    [129, 'fault'],
+    [137, 'fault'],
+    [192, 'fault'],
+  ] as [Fault, string][])('Y: a replay in which a command faults (%s) is no evidence', async (fault, ended) => {
+    const { f, hits } = exitOnly(fault);
+    const out = await judge(withTest(EXIT_ONLY), f, CLI);
+    expect(hits).toEqual(['cat src/add.js']);
+    expect(out.verdict, `${out.reason} ${JSON.stringify(out.replays)}`).toBe('could_not_check');
+    expect(out.replays).toContainEqual(expect.objectContaining({ id: 'h2', run: 'replay', exec: 0, ended }));
+    expect(out.reason).toMatch(new RegExp(`h2 replay of command 0: ${ended} after \\d+ ms`));
+  });
+
+  it('Y: a replay that passes although a command faulted in it is no evidence either', async () => {
+    const body = "await exec(['noop']); try { await exec(['extra']); } catch {} const v = await exec(['cat', 'src/add.js']); assert.match(v.stdout, /a [+] b/);";
+    let hit = false;
+    const f = scripted((argv, ran, there, marker) => {
+      if (argv === 'extra' && there && !ran.includes('noop') && !hit) {
+        hit = true;
+        return inject('timeout', marker);
+      }
+      return argv.startsWith('cat') && !there ? gone(marker) : ok(marker, argv.startsWith('cat') ? 'a + b' : '');
+    });
+    const out = await judge(withTest(body), f, CLI);
+    expect(hit).toBe(true);
+    expect(out.verdict, `${out.reason} ${JSON.stringify(out.replays)}`).toBe('could_not_check');
+  });
+
+  it('Y: a command the driver cannot run in the empty run decides nothing', async () => {
+    const f = scripted((_argv, _ran, there, marker) => (there ? ok(marker, '5\n') : inject('the driver throws', marker)));
+    const out = await judge(withTest(`${RUN} assert.strictEqual(r.stdout, '5\\n');`), f, CLI);
+    expect(out.verdict, out.reason).toBe('could_not_check');
+    expect(out.replays).toContainEqual(expect.objectContaining({ id: 'h2', run: 'empty_workspace', ended: 'fault', detail: expect.stringMatching(/docker client failed/) }));
+  });
+
+  it.each([125, 126, 127])('Y control: build then run passes, and exit code %i of the program that was not built is an answer', async (code) => {
+    const f = scripted((argv, ran, there, marker) => {
+      if (argv === 'build') return there ? ok(marker) : gone(marker);
+      return there && ran.includes('build') ? ok(marker, 'built\n') : gone(marker, code);
+    });
+    const out = await judge(withTest("await exec(['build']); const r = await exec(['./out']); assert.strictEqual(r.stdout, 'built\\n');"), f, CLI);
+    expect(out.verdict, `${out.reason} ${JSON.stringify(out.replays)}`).toBe('pass');
+    expect(out.replays).toContainEqual(expect.objectContaining({ id: 'h2', run: 'replay', exec: 0, ended: 'fault' }));
+  });
+
   it('in the empty run an exit code of 126, 127, or a signal is an answer: the repository is simply not there', async () => {
     for (const code of [126, 127, 134]) {
       const f = fakeJudge(undefined, {

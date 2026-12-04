@@ -71,11 +71,15 @@ Every slice follows strict TDD (write failing tests first, verify failure, imple
 
 ### PR #5 slice 3: per-requirement evidence rule, empty-workspace control, replay reasons
 - **Branch:** `feat/pr5-evidence-empty-workspace` off `80eedb9`.
-- **Status (2026-12-04):** built, independent QA owed. Revision and checks are in `HANDOFF.md`.
+- **Status (2026-12-04):** open as PR #9. QA on `d65c5f8`: not PASS, defect Y (strike 1, Medium). Fixed; QA recheck owed. Revision and checks are in `HANDOFF.md`.
+- **Defect Y (strike 1):** a replay in which a command faulted counted as evidence, so a run could pass while `replays` logged the unfinished replay. A timeout, a failed start, no exit code (killed or over the output limit) and exit codes 129 to 192 now leave a replay unfinished (`could_not_check`); 125 to 127 stay an answer (Chief ruling).
 - **Defect W (strike 1):** every passing hidden test also runs against an empty workspace; a pass there, or a run that does not finish there, is `could_not_check`. A test that only runs commands and passes without each of them is `could_not_check` too. Live tests cover the seven vacuous forms with a same-run control, red on `80eedb9`.
 - **Per requirement:** one requirement per hidden test, in the Examiner prompt and `draft-screen.ts`. The old side-effect rule (T) now applies only to a test that also calls or gets; command-only tests pass state between commands (quiet command read back, todo `add` then `list`).
 - **Open for the Chief:** a command's effect read through `call`/`get` beside that command's checked exit code stays `could_not_check` and is refused at drafting. It has the same shape as T's marker, so no rule can accept one and refuse the other without new draft syntax. A marker passed between two commands now passes (same shape as `add` then `list`).
 - **Replay reasons:** `JudgeOutcome.replays` records timeout, fault, or not repeated, with elapsed time and limit. No limit was changed.
+
+### Follow-up (separate, non-blocking, not in PR #9): patched line endings
+- On a Windows host with system `core.autocrlf=true`, the Judge's `git apply` writes a newly added patched file with CRLF (QA confirmed it inside a live Judge room). Pin `core.autocrlf=false` and `core.eol=lf` on that call, with a red-on-base test; check modified files too (QA checked only an added file).
 
 ## PR #6: 11 Automated TDD Attack Tests (`vf attacks`), Golden Eval Benchmark Suite & Showcase Kit
 - **Branch:** `feat/pr6-attacks-evals-showcase`

@@ -69,6 +69,15 @@ export function commandOutcome(r: RoomExecResult, marker: string, anyCode = fals
   if (!anyCode && ((r.exitCode >= 125 && r.exitCode <= 127) || (r.exitCode > 128 && r.exitCode <= 192))) return { failed: `did not start or was killed (${r.exitCode})` };
   return { code: r.exitCode, stdout: r.stdout, stderr: r.stderr.slice(marker.length + 1) };
 }
+/**
+ * Defect Y: whether a failed command leaves its further run unfinished. Only 125 to 127 from a command that did start is
+ * still an answer there: a replay that skips a build gets it from the program that was not built. A timeout, a failed
+ * start, no exit code, too much output, or a signal (129 to 192) says nothing about the test.
+ */
+function noAnswer(r: RoomExecResult, marker: string): boolean {
+  const any = commandOutcome(r, marker, true);
+  return 'failed' in any || any.code > 127;
+}
 const GUARD = `${JUDGE_PATHS.judge}/judge_guard.js`;
 
 /**
@@ -357,8 +366,12 @@ export async function runJudge(o: {
     };
     const restingOnExitCodes: string[] = [];
     const inspected = new Set<string>();
-    /** `faults` collects why commands of this attempt gave no answer. */
-    const attempt = async (t: { id: string; filename: string }, limitMs: number, control: ExecControl | null, empty = false, faults: string[] = []): Promise<HarnessOutcome> => {
+    /** `failed` collects why commands of an attempt failed; `unanswered` is set when one of them gave no answer. */
+    interface CommandFaults {
+      failed: string[];
+      unanswered: boolean;
+    }
+    const attempt = async (t: { id: string; filename: string }, limitMs: number, control: ExecControl | null, empty = false, faults: CommandFaults = { failed: [], unanswered: false }): Promise<HarnessOutcome> => {
       await freshen(empty);
       const dir = `${JUDGE_PATHS.harness}/${randomBytes(16).toString('hex')}`;
       const file = `${dir}/${t.id}.cjs`;
@@ -376,13 +389,23 @@ export async function runJudge(o: {
       const running = new Set<Promise<unknown>>();
       const exec = (r: CommandRequest): Promise<CommandOutcome> => {
         const marker = randomBytes(16).toString('hex');
+        const failed = (why: string, unanswered: boolean) => {
+          faults.failed.push(`command ${r.cmd.join(' ').slice(0, 80)}: ${why}`);
+          if (unanswered) faults.unanswered = true;
+        };
         const p = o.driver
           .run(h, ['sh', '-c', START, 'vf', marker, ...r.cmd], { user: COMMAND, workdir: '/workspace', tmpdir: '/tmp', input: r.input, timeoutMs: Math.max(1, Math.min(r.timeoutMs, deadline - Date.now())), maxOutputBytes: MAX_COMMAND_OUTPUT, keepOnTimeout: true })
-          .then((x) => {
-            const c = commandOutcome(x, marker, empty);
-            if ('failed' in c) faults.push(`command ${r.cmd.join(' ').slice(0, 80)}: ${c.failed}`);
-            return c;
-          });
+          .then(
+            (x) => {
+              const c = commandOutcome(x, marker, empty);
+              if ('failed' in c) failed(c.failed, noAnswer(x, marker));
+              return c;
+            },
+            (e: unknown) => {
+              failed(`did not start: ${(e as Error)?.message ?? String(e)}`, true);
+              throw e;
+            },
+          );
         running.add(p);
         const gone = () => void running.delete(p);
         p.then(gone, gone);
@@ -412,7 +435,7 @@ export async function runJudge(o: {
       // Only the harness's token-bound report can pass a hidden test; exit codes can only fail it.
       await record(t.id, out.status === 'pass' ? 0 : out.status === 'assertion_failed' ? 1 : out.status === 'timeout' ? null : 2, out.status === 'timeout');
       if (out.status !== 'pass') continue;
-      /** One further run of this passing test. Whatever keeps it from finishing is noted in `replays`. */
+      /** One further run of this passing test. Whatever keeps it from finishing, and any command fault, is noted in `replays`. */
       const again = async (control: ExecControl | null, empty: boolean): Promise<{ r: HarnessOutcome; finished: boolean }> => {
         const left = deadline - Date.now();
         const limitMs = Math.max(0, Math.min(testTimeout, left, Math.max(10_000, elapsed * 3)));
@@ -423,7 +446,7 @@ export async function runJudge(o: {
           note('timeout', 'the time limit of the whole run was used up');
           return { r: { ...out, status: 'timeout', category: null }, finished: false }; // fails closed
         }
-        const faults: string[] = [];
+        const faults: CommandFaults = { failed: [], unanswered: false };
         let r: HarnessOutcome;
         try {
           r = await attempt(t, limitMs, control, empty, faults);
@@ -432,17 +455,23 @@ export async function runJudge(o: {
           throw e;
         }
         const reported = r.status === 'pass' || (r.category !== null && TEST_FAILURES.has(r.category));
-        if (r.status === 'timeout') note('timeout', ['the hidden test did not finish', ...faults].join('; '));
-        else if (faults.length > 0) note(faults.some((f) => f.endsWith(': timed out')) ? 'timeout' : 'fault', faults.join('; '));
+        const { failed } = faults;
+        if (r.status === 'timeout') note('timeout', ['the hidden test did not finish', ...failed].join('; '));
+        else if (failed.length > 0) note(failed.some((f) => f.endsWith(': timed out')) ? 'timeout' : 'fault', failed.join('; '));
         else if (!reported) note('fault', `no usable result from the harness: ${r.category ?? 'no report'}`);
         else if (!empty && control === null && r.status !== 'pass') note('not_repeated', `the unchanged replay ended as ${r.category}`);
-        return { r, finished: r.status !== 'timeout' && reported && faults.length === 0 };
+        return { r, finished: r.status !== 'timeout' && reported && !faults.unanswered };
+      };
+      /** Defect Y: an unfinished replay is neither a pass nor evidence, however the harness ended. */
+      const replayed = async (control: ExecControl | null): Promise<HarnessOutcome> => {
+        const { r, finished } = await again(control, false);
+        return finished ? r : { ...r, status: 'error', category: null };
       };
       // Defect W: the same test against an empty workspace. A pass there owes nothing to the patch.
       const empty = await again(null, true);
       if (empty.r.status === 'pass') vacuous.push(t.id);
       else if (!empty.finished) undecided.push(t.id);
-      else if (await restsOnExitCodes(out, async (control) => (await again(control, false)).r)) restingOnExitCodes.push(t.id);
+      else if (await restsOnExitCodes(out, replayed)) restingOnExitCodes.push(t.id);
     }
 
     // 6. Guard writes the nonce-bound verdict; only that file is parsed.

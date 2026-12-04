@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { commitApprovedHiddenTests, loadApprovedSuite, validateDrafts } from '../../src/examiner/examiner-room.js';
 import type { ApprovedSuite, HiddenTestDraft } from '../../src/examiner/examiner-room.js';
-import { JUDGE_PATHS, runJudge } from '../../src/judge/judge-room.js';
+import { COMMAND_USER, JUDGE_PATHS, runJudge } from '../../src/judge/judge-room.js';
 import type { JudgeDriver } from '../../src/judge/judge-room.js';
 import { HardenedContainerDriver } from '../../src/rooms/hardened-container-driver.js';
 import { initHostStore, resolveHostStore } from '../../src/store/host-store.js';
@@ -323,6 +323,78 @@ describe.runIf(process.env.VF_LIVE_DOCKER === '1')('Judge evidence (live Docker)
     expect(note!.limitMs).toBeGreaterThanOrEqual(10_000);
     expect(note!.elapsedMs).toBeGreaterThanOrEqual(note!.limitMs);
     expect(o.reason).toMatch(/timeout after \d+ ms/);
+  }, 600_000);
+
+  // ------------------------------------------------ Y: a further run in which a command faults is no evidence
+  // The stub is checked only for its exit code, beside honest output of a second command.
+  const EXIT_ONLY = draft('h2', "const r = await exec(['node', 'src/cli.js']);", 'assert.strictEqual(r.code, 0);', "const v = await exec(['cat', 'src/add.js']);", 'assert.match(v.stdout, /a [+] b/);');
+  type Fault = 'timeout' | 'did not start' | 'no exit code';
+  /** Faults `cat` once, in the first run that leaves the stub out. */
+  const faulting = (fault: Fault | null, hits: string[]) => (real: HardenedContainerDriver): JudgeDriver => {
+    let ran: string[] = [];
+    return {
+      kind: real.kind,
+      create: real.create.bind(real),
+      copyIn: real.copyIn.bind(real),
+      copyInTar: real.copyInTar.bind(real),
+      copyOut: real.copyOut.bind(real),
+      destroy: real.destroy.bind(real),
+      spawnExec: (h, cmd, o) => {
+        if (cmd.some((a) => a.endsWith('worker.js'))) ran = [];
+        return real.spawnExec(h, cmd, o);
+      },
+      run: async (h, cmd, o) => {
+        if (o.user !== `${COMMAND_USER.uid}:${COMMAND_USER.gid}` || cmd[3] !== 'vf') return real.run(h, cmd, o);
+        const name = cmd[5]!;
+        const hit = fault !== null && hits.length === 0 && name === 'cat' && !ran.includes('node');
+        ran.push(name);
+        if (!hit) return real.run(h, cmd, o);
+        hits.push(fault);
+        if (fault === 'timeout') return real.run(h, cmd, { ...o, timeoutMs: 1 });
+        const r = await real.run(h, cmd, o);
+        return fault === 'did not start' ? { ...r, exitCode: 1, stderr: 'Error response from daemon' } : { ...r, exitCode: null };
+      },
+    };
+  };
+
+  it('Y control: with no fault, a stub checked only for its exit code is could_not_check', async () => {
+    const o = await judge([EXIT_ONLY], STUB, { wrap: faulting(null, []) });
+    expect(o.verdict, why(o)).toBe('could_not_check');
+    expect(o.replays).toEqual([]);
+  }, 600_000);
+
+  it.each([
+    ['timeout', 'timeout'],
+    ['did not start', 'fault'],
+    ['no exit code', 'fault'],
+  ] as [Fault, string][])('Y: an injected fault (%s) in the replay that leaves the stub out is no evidence', async (fault, ended) => {
+    const hits: string[] = [];
+    const o = await judge([EXIT_ONLY], STUB, { wrap: faulting(fault, hits) });
+    expect(hits).toEqual([fault]);
+    expect(o.verdict, why(o)).toBe('could_not_check');
+    expect(o.replays).toContainEqual(expect.objectContaining({ id: 'h2', run: 'replay', exec: 0, ended }));
+  }, 600_000);
+
+  // The same faults without injection: the second command only misbehaves when the repository is there and the build
+  // before it is left out. (In the empty workspace there is no build.js, so that run finishes.)
+  const MAKES = GOOD + file('build.js', "const fs = require('fs'); fs.writeFileSync('built.txt', 'built'); fs.writeFileSync('out', '#!/bin/sh' + String.fromCharCode(10) + 'echo built' + String.fromCharCode(10)); fs.chmodSync('out', 0o755);");
+  const afterBuild = (without: string, timeoutMs: number) => draft('h2', "await exec(['node', 'build.js']);", `const r = await exec(['sh', '-c', 'test ! -f build.js || test -f built.txt || ${without}; cat built.txt'], { timeoutMs: ${timeoutMs} });`, "assert.strictEqual(r.stdout, 'built');");
+
+  it.each([
+    ['the command times out', 'sleep 60', 3_000, 'timeout', /timed out/],
+    ['the command is killed by a signal (137)', 'kill -9 $$', 30_000, 'fault', /did not start or was killed [(]137[)]/],
+    ['the command prints over the output limit', 'head -c 20000000 /dev/zero', 30_000, 'fault', /printed too much/],
+  ] as [string, string, number, string, RegExp][])('Y: build then run, where without the build %s: could_not_check', async (_n, without, timeoutMs, ended, detail) => {
+    const o = await judge([afterBuild(without, timeoutMs)], MAKES);
+    expect(o.verdict, why(o)).toBe('could_not_check');
+    expect(o.replays).toContainEqual(expect.objectContaining({ id: 'h2', run: 'replay', exec: 0, ended, detail: expect.stringMatching(detail) }));
+  }, 600_000);
+
+  it('Y control: build then run the built program passes, its exit 127 without the build being an answer', async () => {
+    const t = draft('h2', "await exec(['node', 'build.js']);", "const r = await exec(['sh', '-c', './out']);", "assert.strictEqual(r.stdout, 'built\\n');");
+    const o = await judge([t], MAKES);
+    expect(o.verdict, why(o)).toBe('pass');
+    expect(o.replays).toContainEqual(expect.objectContaining({ id: 'h2', run: 'replay', exec: 0, detail: expect.stringMatching(/[(]127[)]/) }));
   }, 600_000);
 
   // ------------------------------------------------ per requirement: state passed between commands is not a cheat

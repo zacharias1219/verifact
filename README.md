@@ -15,7 +15,7 @@ In development, with no release. The full task loop is incomplete.
 | Examiner room, offline Judge, verdict parser | Built as modules; PR #4 merged without a QA PASS |
 | Inspector-route fix (defect V) | Merged in PR #5 with a QA PASS for that route only |
 | Commands outside the code host (PR #5 slice 2) | Merged in PR #8 with a QA PASS on `240db8c` |
-| Evidence rule and empty-workspace run (PR #5 slice 3) | Built and tested by the builder; independent QA pending |
+| Evidence rule and empty-workspace run (PR #5 slice 3) | Open PR; QA found defect Y on `d65c5f8`, fixed by the builder; QA recheck pending |
 | `vf run`, `vf apply`, `vf list`, `vf inspect` | Planned |
 | `vf attacks`, golden eval suite | Planned |
 
