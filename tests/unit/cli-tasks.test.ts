@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CliContext } from '../../src/cli/main.js';
 import { main } from '../../src/cli/main.js';
 import { runTask } from '../../src/controller/run-task.js';
@@ -17,6 +17,9 @@ import type { CommandRunner } from '../../src/util/exec.js';
 import { runCommand } from '../../src/util/exec.js';
 import { FAIL_H1, GOOD, WRONG, commitRepo, fakes } from '../controller-fakes.js';
 import { cleanupTempDirs, flipByte, makeTempDir } from '../helpers.js';
+
+// Every case spawns dozens of git processes; on a loaded Windows host one process start can take 250 ms.
+vi.setConfig({ testTimeout: 120_000 });
 
 afterEach(cleanupTempDirs);
 

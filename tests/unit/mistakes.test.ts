@@ -1,12 +1,15 @@
 import { readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runTask } from '../../src/controller/run-task.js';
 import { loadApprovedSuite } from '../../src/examiner/examiner-room.js';
 import { approvePending, discardPending, listPending, loadStandingChecks, staleChecks } from '../../src/mistakes/mistakes.js';
 import type { CheckRun } from '../../src/mistakes/mistakes.js';
 import { FAIL_H1, PASS_H1, WRONG, failed, fakes } from '../controller-fakes.js';
 import { cleanupTempDirs } from '../helpers.js';
+
+// Every case spawns dozens of git processes; on a loaded Windows host one process start can take 250 ms.
+vi.setConfig({ testTimeout: 120_000 });
 
 afterEach(cleanupTempDirs);
 
