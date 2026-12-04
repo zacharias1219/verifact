@@ -160,7 +160,7 @@ const CLAUDE_PROMPT = (taskFile: string, workspace: string) =>
 
 /**
  * Claude Code in headless mode (`claude -p ... --output-format json`) with read-only tools.
- * Unverified live: needs an examiner image with Claude Code and proxy credentials (PR #5).
+ * Run live with the real CLI against a stand-in model API (`npm run journey`); not yet against a real model.
  */
 export class ClaudeCodeExaminerAdapter implements ExaminerAdapter {
   readonly name = 'claude-code';

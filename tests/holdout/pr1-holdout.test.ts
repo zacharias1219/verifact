@@ -764,8 +764,9 @@ describe('holdout: CLI fail-closed exit codes', () => {
     expect(vf('verify', 't-7')).toBe(0);
     writeFileSync(join(store.dirs.records, 't-7', 'patch.diff'), 'y');
     expect(vf('verify', 't-7')).toBe(1);
-    // PR #2 implements `vf prove`; `vf run` is still a stub (PR #5), so it carries the "stub exits 2" check.
-    expect(vf('run')).toBe(2);
+    // PR #5 implements `vf run`; `vf attacks` is still a stub (PR #6), so it carries the "stub exits 2" check.
+    expect(vf('attacks')).toBe(2);
+    expect(vf('run')).toBe(1); // no task text: usage error, no room
     expect(vf('nonsense')).toBe(1);
     expect(gitStatusIgnored(repo)).toBe('');
   });

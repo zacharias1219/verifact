@@ -6,17 +6,17 @@ VeriFact is a local CLI for checking patches written by AI coding agents. Hidden
 
 ## Status
 
-In development, with no release. The full task loop is incomplete.
+In development, with no release. `vf run` completes the task loop against a scripted stand-in for the model API (see "Verify the user journey"). It has not been run against a real model.
 
-| Part | State on `main` |
+| Part | State |
 |---|---|
 | `vf init`, `vf verify`, `vf doctor`, `vf prove` | Available |
-| Secret scanner, risk classifier, offline dependency prep | Built as modules |
-| Examiner room, offline Judge, verdict parser | Built as modules; PR #4 merged without a QA PASS |
+| Secret scanner, risk classifier, offline dependency prep | Built; connected by `vf run` |
+| Examiner room, offline Judge, verdict parser | Built; PR #4 merged without a QA PASS |
 | Inspector-route fix (defect V) | Merged in PR #5 with a QA PASS for that route only |
 | Commands outside the code host (PR #5 slice 2) | Merged in PR #8 with a QA PASS on `240db8c` |
-| Evidence rule and empty-workspace run (PR #5 slice 3) | Open PR; QA found defect Y on `d65c5f8`, fixed by the builder; QA recheck pending |
-| `vf run`, `vf apply`, `vf list`, `vf inspect` | Planned |
+| Evidence rule and empty-workspace run (PR #5 slice 3) | Merged in PR #9 with a QA PASS on `6916842` |
+| `vf run`, `vf apply`, `vf list`, `vf inspect`, proof page, candidate checks | Built; review state is in `.factory/HANDOFF.md` |
 | `vf attacks`, golden eval suite | Planned |
 
 Before the PR #4 merge, the live Docker suite at `81ed588` recorded 1,445 passed and 3 skipped on Windows 11. These are the project's own tests. At `fbeb7cc`, the PR #5 head, QA recorded 1,504 passed, 17 skipped and 0 failed in one full live run. The independent attack pass covers the inspector route only (see the security model below).
@@ -25,15 +25,15 @@ Before the PR #4 merge, the live Docker suite at `81ed588` recorded 1,445 passed
 
 1. A secret scan runs before committed files enter any room. No host folder is mounted.
 2. The Examiner room sees the task and starting commit, and drafts hidden tests for human approval.
-3. The Builder room produces a patch. Model keys stay on the host behind a proxy.
+3. The Builder room runs Claude Code and produces a patch. Model keys stay on the host behind a proxy. The host classifies the patch as Low, Normal, or High risk; a High-risk patch waits for your approval.
 4. The Judge room runs with no network. Loaded code runs in a code host under one unprivileged user, and each command a hidden test runs starts outside it under another. Both are separate from the hidden tests and the harness.
-5. The host parses a strict verdict and signs the record with Ed25519.
+5. The host parses a strict verdict and signs the record and a one-page proof (`proof.md`, `proof.html`) with Ed25519.
 
-This is the target flow; `vf run` will connect these parts.
+A failed run is retried at most three times. The Builder learns only which approved requirements were not met. A run also stops at 10 minutes per Builder attempt, 5 minutes per Judge run, and $2.50 of reported model spend.
 
 ## Try it
 
-Needs Node 22 or later, Git, and Docker Desktop for `vf prove`. Windows 11 is the tested platform. macOS rooms are unverified.
+Needs Node 22 or later, Git, and Docker Desktop. Windows 11 is the tested platform. macOS rooms are unverified.
 
 ```sh
 npm ci
@@ -41,6 +41,41 @@ npm run build
 node dist/bin/vf.js doctor
 node dist/bin/vf.js prove
 ```
+
+Then, in a terminal inside your own repository (PowerShell, with `$vf` set to the full path of `dist/bin/vf.js`):
+
+```powershell
+node $vf init
+$env:ANTHROPIC_API_KEY = Read-Host 'Anthropic API key'
+node $vf run "Describe the change you want"
+node $vf list
+node $vf inspect <task-id>
+node $vf apply <task-id>
+```
+
+`vf run` spends model credits on your key. It works on the committed files at `HEAD`. Every approval needs an interactive terminal; with piped input nothing is approved. The first run builds the agent room image `verifact/claude-code:2.1.336`. `vf apply` accepts only a verified `pass` while `HEAD` is still the starting commit, and it commits nothing.
+
+Optional visible checks live in the judge store that `vf init` prints, in `checks/checks.json`:
+
+```json
+{ "version": 1, "checks": [{ "id": "readme", "requirementLabel": "README exists", "command": ["node", "-e", "process.exit(require('fs').existsSync('README.md') ? 0 : 1)"] }] }
+```
+
+A requirement that fails with an assertion in two or more attempts of a task is proposed as a candidate check. It joins later suites only after you approve it. A check that runs 20 times in a row without catching a failure is flagged for review.
+
+## Verify the user journey
+
+| | |
+|---|---|
+| Environment | Windows 11, Node 22 or later, Git, Docker Desktop running Linux containers; network access for the first image build |
+| Start | `npm ci`, then `npm run journey` |
+| Ready when | The build finishes and `vf init (exit 0)` is printed |
+| Fixture | A temporary repository and judge store made by the script, with a scripted stand-in for the model API on `127.0.0.1` and a placeholder key. No paid model call is made |
+| Actions | The built CLI runs Low, Normal (failed attempt, then retry), High refused, High approved, three failures with a candidate check, and a run with that check; then `verify`, `apply`, `list`, `inspect`. The rooms and the Claude Code binary are real; approvals are answered by the script |
+| Expected | `JOURNEY PASSED`, exit 0, and 0 containers and 0 networks left behind |
+| Failure | `JOURNEY FAILED` with the reason, exit 1. If Docker is not reachable, start Docker Desktop and run `node dist/bin/vf.js doctor` |
+| Evidence | The folder printed at the end: `journey.log`, the fixture repository, and the signed records |
+| Cleanup | Delete that folder. The agent image stays for the next run; remove it with `docker rmi verifact/claude-code:2.1.336` |
 
 ## Security model & known limitations
 
@@ -68,6 +103,7 @@ Known and accepted limits of a black-box judge:
    - **Measured:** a directory made with `mkdtemp` is `0700`. A command is refused one that a call made, and a call is refused one that a command made: permission denied both ways, where `31389ba` allowed both. A live test holds this. A command cannot change the mode or owner of a submitted file or directory, or set explicit timestamps on a submitted file, because it does not own them (QA, `1adf381`).
    - **Read from the code, unmeasured:** any other file or directory that one untrusted uid deliberately creates as `0600` or `0700` and the other must open; on a Windows host, a single command line longer than about 32,000 characters.
 9. **Exit codes treated as faults.** A command that exits with 125 to 127 or 129 to 192 counts as not run or killed, so a test that expects such a code fails.
+10. **Egress through the model provider.** The proxy limits which hosts a Builder or Examiner room can reach, and does not inspect request bodies. A process in such a room could ask the model provider to run its web search or web fetch tools. `vf run` turns those tools off in the agent command, which does not stop a direct API call. Found by reading the code; not measured.
 
 Each hidden test covers one requirement, and each passing test runs once more against an empty repository, where it must fail. A wrong patch can still get `pass` when a weak test slips through approval: for example, state passed from one command to a later one counts as evidence, and so does any output that an empty repository cannot produce. The specification lists these limits (section 8, limit 10).
 
