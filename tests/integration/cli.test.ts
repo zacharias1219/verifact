@@ -56,10 +56,6 @@ describe('vf help and stubs', () => {
   });
 
   it.each([
-    ['run', 'PR #5'],
-    ['apply', 'PR #5'],
-    ['list', 'PR #5'],
-    ['inspect', 'PR #5'],
     ['attacks', 'PR #6'],
   ])('%s is a clean stub that exits 2', async (cmd, pr) => {
     const s = makeCtx(process.cwd(), {});

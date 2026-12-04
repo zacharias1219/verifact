@@ -19,19 +19,20 @@ import type { JudgeDriver, JudgeOutcome, VisibleCheck, runJudge } from '../judge
 import { redactForRetry } from '../judge/retry-redactor.js';
 import type { RetryHint } from '../judge/retry-redactor.js';
 import type { Verdict } from '../judge/verdict-parser.js';
-import { approvePending, discardPending, listPending, loadStandingChecks, proposeChecks, staleChecks } from '../mistakes/mistakes.js';
+import { loadStandingChecks, proposeChecks } from '../mistakes/mistakes.js';
+import { reportIdleChecks, reviewPendingChecks } from '../mistakes/review.js';
 import type { Policy } from '../policy/policy.js';
 import { renderProofHtml, renderProofMarkdown } from '../proof/proof.js';
 import type { CredentialProxy } from '../proxy/credential-proxy.js';
 import { writeSignedRecord } from '../records/record-bundle.js';
-import { TASK_KIND, checkRuns, listTaskRecords } from '../records/task-record.js';
+import { TASK_KIND } from '../records/task-record.js';
 import type { AttemptRecord, TaskPayload } from '../records/task-record.js';
 import { classifyPatch } from '../risk/risk-classifier.js';
 import type { RiskResult } from '../risk/risk-classifier.js';
 import { prepareStartingSnapshot } from '../scanner/precopy-gate.js';
 import type { HostStorePaths } from '../store/host-store.js';
 import type { CommandRunner } from '../util/exec.js';
-import { block, oneLine } from '../util/terminal.js';
+import { oneLine } from '../util/terminal.js';
 import { reviewHiddenTests, reviewHighRisk } from './approval.js';
 import type { Ask } from './approval.js';
 import { builderPrompt } from './prompt.js';
@@ -113,29 +114,6 @@ export async function runTask(deps: RunTaskDeps, task: string): Promise<TaskResu
     return finish(deps, task, commit, created, checks, run);
   } finally {
     rmSync(stage, { recursive: true, force: true });
-  }
-}
-
-/** The `vf run` review prompt for candidate checks. Unanswered ones stay pending. */
-async function reviewPendingChecks(deps: RunTaskDeps): Promise<void> {
-  const pending = listPending(deps.store);
-  if (pending.length === 0) return;
-  if (!deps.ask) {
-    deps.out(`${pending.length} candidate check(s) wait for approval; see \`vf inspect\`.`);
-    return;
-  }
-  for (const c of pending) {
-    deps.out('');
-    deps.out(`Candidate check ${c.id}: "${oneLine(c.requirementLabel)}" failed ${c.failures} times in ${c.sourceTaskId}.`);
-    for (const line of block(c.content).replace(/\n$/, '').split('\n')) deps.out(`    | ${line}`);
-    const a = (await deps.ask('Add this candidate check to every later suite? [a]pprove, [d]iscard, [s]kip: '))?.trim().toLowerCase();
-    if (a === 'a' || a === 'approve') {
-      approvePending(deps.store, c.id);
-      deps.out(`  approved as a standing check`);
-    } else if (a === 'd' || a === 'discard') {
-      discardPending(deps.store, c.id);
-      deps.out('  discarded');
-    }
   }
 }
 
@@ -399,10 +377,7 @@ function finish(deps: RunTaskDeps, task: string, commit: string, created: Date, 
       out(`Candidate check ${c.id} proposed: "${oneLine(c.requirementLabel)}" failed ${c.failures} times. It does nothing until you approve it (\`vf inspect ${taskId}\` or the next \`vf run\`).`);
     }
   }
-  const active = [...checks.checks.map((c) => ({ id: c.id, label: c.requirementLabel })), ...loadStandingChecks(store).map((s) => ({ id: s.id, label: s.requirementLabel }))];
-  for (const s of staleChecks({ runs: checkRuns(listTaskRecords(store, keys.publicKeyPem)), active, threshold: policy.staleCheckThreshold })) {
-    out(`Idle check: "${oneLine(s.label)}" (${s.id}) has run ${s.idleRuns} times in a row without catching a failure. Review whether it still earns its place.`);
-  }
+  reportIdleChecks({ store, publicKeyPem: keys.publicKeyPem, policy, visibleChecks: checks.checks, out });
 
   out('');
   out(`Verdict: ${verdict}`);
