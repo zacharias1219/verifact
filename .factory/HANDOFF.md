@@ -9,10 +9,10 @@
 - Fixed: Judge `git apply` line endings (3 cases red on `4dcd774`); diff parser trailing tab on paths with spaces.
 
 ## Verification (Windows 11, Node 25.9.0, Docker 29.9.3)
-- Code head : lint, typecheck, build clean; unit 1552 passed, 200 skipped, 0 failed;  passed (Low, Normal with retry, High refused and approved, candidate and standing check); 0 containers and networks left; CI 5/5 green.
-- Full live Docker suite on : 1734 passed, 18 skipped, 0 failed. Later commits change only 3 new test timeouts and docs.
-- Installed  in a Windows pseudo console:  approved, Ctrl+C approved nothing.
-- Flaky under host load (low battery): two earlier unit-only runs had 3 to 5 failures (30 s timeouts; timing cases in  and , files unchanged), and one more had 3 timeouts before the timeout change.
+- On `3dad68e`: lint, typecheck, build clean; unit 1552 passed, 200 skipped, 0 failed; `npm run journey` passed (Low, Normal with retry, High refused and approved, candidate and standing check); 0 containers and networks left; CI 5/5 green.
+- Full live Docker suite on `22d94c8`: 1734 passed, 18 skipped, 0 failed. Later commits change only 3 new test timeouts and docs.
+- Installed `vf inspect` in a Windows pseudo console: `a` approved, Ctrl+C approved nothing.
+- Flaky on a slow host (low battery): three earlier unit-only runs had 3 to 5 failures, mostly 30 s timeouts. One had two timing assertions in `pr2-holdout` and `harness-runtime` (files unchanged); its failing files passed with one worker.
 
 ## QA Focus
 - `tests/holdout/pr1-holdout.test.ts`: stub-exit check moved from `vf run` to `vf attacks`.
