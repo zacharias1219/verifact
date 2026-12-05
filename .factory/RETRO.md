@@ -65,6 +65,12 @@
 - **Anti-Bloat Verdict:** Clean 0-strike run, no new global `coding-standards.md` rule added (10/35 active). Non-blocking QA follow-ups (A08 guard-off control, fresh-room/by-address tests, `sign_in`/`sign_up` risk globs, p95/schema rate in evals) logged in `TASKS.md` and `HANDOFF.md` so showcase docs never overclaim.
 - **Evidence:** `Shared/Divisions/portfolio-projects/qa-attacks/verifact-pr11/EVIDENCE.md`.
 
+## Milestone Retro: PR #12 (PR #6 Showcase & Release Packet, auto-merged `e96abe2`, 2026-12-05)
+- **PR / Revision:** PR #12 (`feat/pr6-showcase-release-packet`, head `1f38271`, auto-merged to `main` at `e96abe2`, base `bc729e5`). Third consecutive first-pass autonomous merge (0 strikes).
+- **Outcome:** `VERDICT: PASS` (`pullrequestreview-6201558595`), CI 5/5 green, QA independently re-ran unit (1616), `vf prove` (7/7), `vf attacks` (11/11), `npm run journey` (pass), and README custom-check/agent examples; writing/exclusion/secret audits clean.
+- **Follow-up routed to tiny doc-only PR #13:** Chief of Staff step-1 auto-merge wording + QA F1 (name unmerged `rt/` & `docs/` branches), F2 (drop an internal channel-routing sentence from the release packet), F3 (email in `Co-authored-by` trailers, 4 found by QA on `1f38271` plus 1 added by the `e96abe2` merge, + Actions logs unscanned), F5 (Defect V attribution), F6 (post-merge status refresh). No new global standard added (10/35 active).
+- **Evidence:** `Shared/Divisions/portfolio-projects/qa-attacks/verifact-pr12/EVIDENCE.md`.
+
 ## Build Note: showcase and release packet (2026-12-05, Release, Infra & Showcase Engineer)
 - **Observed:** the README quickstart ran `vf prove` before `vf init`, which exits 1. It was found by running the steps on a fresh clone of `bc729e5`.
 - **Proposed (status: proposed):** run every quickstart command on a fresh clone with a temporary `VERIFACT_HOME` before a docs release. Success measure: no failing quickstart step at the next release review. Owner: release engineer; check: independent QA. Rollback: delete this note.
