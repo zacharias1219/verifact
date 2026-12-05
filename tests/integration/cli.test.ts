@@ -32,7 +32,7 @@ function makeCtx(cwd: string, env: Record<string, string | undefined>, overrides
 
 const aclEnv = () => ({ VERIFACT_HOME: makeTempDir('vf-home-'), VERIFACT_KEY_MODE: 'acl' });
 
-describe('vf help and stubs', () => {
+describe('vf help', () => {
   it('prints help listing every command', async () => {
     const { ctx, text } = makeCtx(process.cwd(), {});
     expect(await main(['--help'], ctx)).toBe(0);
@@ -55,13 +55,30 @@ describe('vf help and stubs', () => {
     expect(u.text()).toMatch(/unknown command/i);
   });
 
-  it.each([
-    ['attacks', 'PR #6'],
-  ])('%s is a clean stub that exits 2', async (cmd, pr) => {
-    const s = makeCtx(process.cwd(), {});
-    expect(await main([cmd], s.ctx)).toBe(2);
-    expect(s.text()).toMatch(/not implemented yet/i);
-    expect(s.text()).toContain(pr);
+  it('lists no command as planned', async () => {
+    const { ctx, text } = makeCtx(process.cwd(), {});
+    await main(['--help'], ctx);
+    expect(text()).not.toMatch(/planned|not implemented/i);
+  });
+});
+
+describe('vf attacks (fail-closed paths, no Docker needed)', () => {
+  const noDocker: CommandRunner = async (cmd, args, o) =>
+    /docker/i.test(cmd) ? { code: 1, stdout: '', stderr: 'failed to connect to the docker API' } : runCommand(cmd, args, o);
+
+  it('takes no arguments: there is no switch that skips an attack or a guard', async () => {
+    for (const extra of ['--skip', '--no-verify', 'A01']) {
+      const s = makeCtx(process.cwd(), {}, { runner: noDocker });
+      expect(await main(['attacks', extra], s.ctx)).toBe(1);
+      expect(s.text()).toMatch(/takes no arguments/);
+    }
+  });
+
+  it('without a Docker engine runs nothing and exits 1', async () => {
+    const s = makeCtx(process.cwd(), {}, { runner: noDocker });
+    expect(await main(['attacks'], s.ctx)).toBe(1);
+    expect(s.text()).toMatch(/docker/i);
+    expect(s.text()).not.toMatch(/blocked/i);
   });
 });
 

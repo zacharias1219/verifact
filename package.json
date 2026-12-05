@@ -20,7 +20,8 @@
     "lint": "eslint .",
     "test": "vitest run",
     "check": "npm run lint && npm run typecheck && npm test && npm run build",
-    "journey": "npm run build && node scripts/journey.mjs"
+    "journey": "npm run build && node scripts/journey.mjs",
+    "evals": "npm run build && node dist/evals/run-evals.js"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

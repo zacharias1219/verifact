@@ -1,6 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { canonicalize } from '../crypto/canonical-json.js';
 import { VfError } from '../errors.js';
@@ -10,6 +9,7 @@ import { PREP_IMAGES } from '../rooms/images.js';
 import type { RoomDriver, RoomHandle } from '../rooms/types.js';
 import type { PrecopyResult } from '../scanner/precopy-gate.js';
 import type { HostStorePaths } from '../store/host-store.js';
+import { makeScratchDir, removeScratchDir } from '../util/scratch.js';
 import { safePath } from '../util/tar.js';
 
 export interface HiddenTestDraft {
@@ -210,7 +210,7 @@ export async function draftHiddenTests(o: {
 }): Promise<{ drafts: HiddenTestDraft[]; rejected: RejectedDraft[]; adapter: string; warnings: string[] }> {
   if (o.snapshot.verdict !== 'ok') throw new VfError('examiner needs a snapshot that passed the pre-copy secret gate');
   if (o.task.trim() === '') throw new VfError('task description is empty');
-  const stage = mkdtempSync(join(tmpdir(), 'vf-examiner-'));
+  const stage = makeScratchDir('vf-examiner-');
   const token = o.proxy.issueToken('examiner');
   let room: RoomHandle | undefined;
   try {
@@ -228,7 +228,7 @@ export async function draftHiddenTests(o: {
   } finally {
     o.proxy.revokeToken(token);
     if (room) await o.driver.destroy(room);
-    rmSync(stage, { recursive: true, force: true });
+    removeScratchDir(stage);
   }
 }
 

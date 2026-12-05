@@ -173,6 +173,7 @@ export function fakes(o: {
     get capExceeded() {
       return state.proxy.capExceeded;
     },
+    unmetered: null,
     get usage() {
       return { requests: state.prompts.length, inputTokens: 100, outputTokens: 50 };
     },

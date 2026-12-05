@@ -43,6 +43,8 @@ export interface CredentialProxy {
   readonly port: number;
   readonly spentUsd: number;
   readonly capExceeded: boolean;
+  /** Set when a call may have been billed but could not be metered: the first such cause. `capExceeded` is then true as well. */
+  readonly unmetered: string | null;
   readonly usage: { requests: number; inputTokens: number; outputTokens: number };
   readonly events: readonly ProxyEvent[];
   /** Ephemeral per-room session token (256-bit). Judge rooms never get one. */
@@ -101,6 +103,7 @@ export async function startCredentialProxy(o: CredentialProxyOptions): Promise<C
   const sockets = new Set<Socket | Duplex>();
   let spentUsd = 0;
   let capExceeded = false;
+  let unmeteredCause: string | null = null;
   let modelQueue: Promise<void> = Promise.resolve();
 
   const note = (e: ProxyEvent) => {
@@ -113,10 +116,15 @@ export async function startCredentialProxy(o: CredentialProxyOptions): Promise<C
     }
     return undefined;
   };
+  /** A call may have been billed but cannot be metered: close the budget for good, and keep why. */
+  const closeUnmetered = (cause: string) => {
+    capExceeded = true;
+    unmeteredCause ??= cause;
+  };
   const charge = (u: Usage | null, ok: boolean) => {
     if (!ok) return; // error responses carry no billable usage
     if (!u) {
-      capExceeded = true; // could not meter a successful call: fail closed
+      closeUnmetered('a successful model response carried no usage numbers'); // fail closed
       return;
     }
     const input = u.input_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens;
@@ -175,15 +183,15 @@ export async function startCredentialProxy(o: CredentialProxyOptions): Promise<C
       await new Promise<void>((done) => {
         let settled = false;
         let complete = false;
+        let idle = false;
         const settle = () => {
           if (!settled) {
             settled = true;
             done();
           }
         };
-        /** The call may have been billed but cannot be metered: close the budget for good. */
-        const unmetered = () => {
-          if (billable) capExceeded = true;
+        const unmetered = (cause: string) => {
+          if (billable) closeUnmetered(idle ? 'the model call timed out' : cause);
         };
         const upstreamReq = send(
           { host: up.host, port: up.port, method: 'POST', path: target, headers, servername: up.host, ...(pinned ? { lookup: pinned } : {}) },
@@ -196,7 +204,7 @@ export async function startCredentialProxy(o: CredentialProxyOptions): Promise<C
             const dropped = () => {
               if (complete) return;
               complete = true;
-              if (ok) unmetered();
+              if (ok) unmetered('the model response ended early');
               res.destroy(); // end the room's request instead of leaving it hanging
               settle();
             };
@@ -218,7 +226,7 @@ export async function startCredentialProxy(o: CredentialProxyOptions): Promise<C
         upstreamReq.on('error', () => {
           if (complete) return;
           complete = true;
-          unmetered(); // the request may have reached upstream: billing unknown
+          unmetered('the connection to the model failed'); // the request may have reached upstream: billing unknown
           if (!res.headersSent) {
             res.writeHead(502, { 'content-type': 'application/json', connection: 'close' });
             res.end(JSON.stringify({ error: { type: 'verifact_proxy', message: 'upstream connection failed' } }));
@@ -228,11 +236,14 @@ export async function startCredentialProxy(o: CredentialProxyOptions): Promise<C
           settle();
         });
         // A silent upstream must not wedge the serialized queue.
-        upstreamReq.setTimeout(o.upstreamTimeoutMs ?? 600_000, () => upstreamReq.destroy(new Error('upstream idle timeout')));
+        upstreamReq.setTimeout(o.upstreamTimeoutMs ?? 600_000, () => {
+          idle = true;
+          upstreamReq.destroy(new Error('upstream idle timeout'));
+        });
         res.on('close', () => {
           if (complete) return;
           complete = true; // room disconnected mid-call: stop upstream, billing unknown
-          unmetered();
+          unmetered('the room went away before the model answered');
           upstreamReq.destroy();
           settle();
         });
@@ -301,6 +312,9 @@ export async function startCredentialProxy(o: CredentialProxyOptions): Promise<C
     },
     get capExceeded() {
       return capExceeded;
+    },
+    get unmetered() {
+      return unmeteredCause;
     },
     get usage() {
       return { ...usage };

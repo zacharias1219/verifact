@@ -16,6 +16,25 @@ const mod = (path: string, added = 1, removed = 0) =>
 const rename = (from: string, to: string) =>
   [`diff --git a/${from} b/${to}`, 'similarity index 100%', `rename from ${from}`, `rename to ${to}`].join('\n');
 
+describe('PR #10 finding N1: whitespace separates words in a sensitive file name', () => {
+  /** What git prints for a modified file whose name holds a space: the ---/+++ lines end in a tab. */
+  const spaced = (path: string) => [`diff --git a/${path} b/${path}`, 'index 1111111..2222222 100644', `--- a/${path}\t`, `+++ b/${path}\t`, '@@ -1 +1 @@', '-a', '+b'].join('\n');
+
+  it.each(['src/auth helper.js', 'src/my auth.js', 'src/Login Page.tsx', 'lib/the payments/total.ts', 'app/user session store.js', 'src/api keys.js'])('%s is High risk', (path) => {
+    const r = classifyPatch(spaced(path));
+    expect(r.level, r.reasons.join('; ')).toBe('High');
+    expect(r.reasons).toContain(`auth, crypto, proxy, payments, or database path: ${path}`);
+  });
+
+  it('a non-breaking space separates words too', () => {
+    expect(classifyPatch(spaced('src/auth\u00a0helper.js')).level).toBe('High');
+  });
+
+  it.each(['src/hello world.js', 'src/monkey business.js', 'src/blog index.js'])('control: %s stays Normal', (path) => {
+    expect(classifyPatch(spaced(path)).level).toBe('Normal');
+  });
+});
+
 describe('parseUnifiedDiff', () => {
   it('extracts paths, statuses, and line counts', () => {
     const files = parseUnifiedDiff([mod('src/a.ts', 3, 2), rename('old/x.md', 'new/x.md')].join('\n'));

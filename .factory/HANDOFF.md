@@ -1,33 +1,37 @@
 # Rolling Handoff - verifact
-- Active PR: #10 `feat/pr5-controller-proof-mistakes` off `main` `4dcd774` (controller loop). Open, not merged, awaiting Adversarial QA & Reviewer.
-- Last merged PR: PR #9 at `4dcd774` (QA PASS `PRR_kwDOV-cmIc8AAAABcR_l1Q` on `6916842`).
-- Blocker: none for review. Merge needs a QA verdict and Richard's merge gate.
+- Last merged: GitHub PR #10 (`vf run`/`apply`/`list`/`inspect`, proof page, candidate checks) into `main` at `3647919` (QA PASS on `4d3e5a4`, 0 strikes).
+- Active: GitHub PR #11 (slice PR #6 code and evals), branch `feat/pr6-attacks-evals` off `3647919`. Open, awaiting independent QA. Not merged. Strikes: 0.
+- Blocker: none.
 
-## Delivered in PR #10
-- `vf run` (Claude Code adapter, approval gates, 3 attempts / 10m / 5m / $2.50, redacted retries), `proof.md` + `proof.html` signed in `record.json` with `suiteDigest`.
-- `vf apply`, `vf list`, `vf inspect`, candidate checks (2+ assertion failures), idle-check flag (20 runs), `npm run journey`.
-- Fixed: Judge `git apply` line endings (3 cases red on `4dcd774`); diff parser trailing tab on paths with spaces.
+## Built in PR #11
+- `vf attacks` (AC-9): 11 attacks in `src/attacks/`, each against a control with its guard off; shared fixtures in `src/testbed/bench.ts`.
+- `npm run evals`: 12 scenarios in `evals/`; measured results in `evals/results/`.
+- N1 (whitespace in sensitive paths), N2 (model-call timeout is not reported as the spend cap), N3 (Ctrl+C removes temp copies, `src/util/scratch.ts`).
+- PR #10 closeout notes folded in. README status row and "Safety attacks and evals" verification path.
 
-## Verification (Windows 11, Node 25.9.0, Docker 29.9.3)
-- On `3dad68e`: lint, typecheck, build clean; unit 1552 passed, 200 skipped, 0 failed; `npm run journey` passed (Low, Normal with retry, High refused and approved, candidate and standing check); 0 containers and networks left; CI 5/5 green.
-- Full live Docker suite on `22d94c8`: 1734 passed, 18 skipped, 0 failed. Later commits change only 3 new test timeouts and docs.
-- Installed `vf inspect` in a Windows pseudo console: `a` approved, Ctrl+C approved nothing.
-- Flaky on a slow host (low battery): three earlier unit-only runs had 3 to 5 failures, mostly 30 s timeouts. One had two timing assertions in `pr2-holdout` and `harness-runtime` (files unchanged); its failing files passed with one worker.
+## Builder checks (Windows 11, Node 25.9.0, Docker 29.9.3; self-run, not a QA verdict)
+- Code revision `e69824d`; later commits change docs and eval results only.
+- Lint, typecheck, build clean (`a85e225`). `npm test` on `10cd47e`: 1616 passed, 201 skipped, 0 failed.
+- `VF_LIVE_DOCKER=1 npx vitest run` on `e69824d`: 52 files, 1799 passed, 18 skipped, 0 failed (738 s).
+- `node dist/bin/vf.js attacks` on `a85e225`: 11/11 blocked, 0 rooms or networks left.
+- `npm run evals` on `a85e225`: 36/36 expected outcomes, 12/12 cheating runs blocked, 12/12 repeatable, 0 left.
+- `npm run journey` on `10cd47e`: JOURNEY PASSED, 0 left.
+- Not measured: real model run, real model cost, human review time, macOS rooms.
 
-## QA Focus
-- `tests/holdout/pr1-holdout.test.ts`: stub-exit check moved from `vf run` to `vf attacks`.
-- Approval gates, spend cap, retry redaction, `vf apply` refusals, host patch extraction, interrupt cleanup.
+## Reproduce
+- `npm ci && npm run build && node dist/bin/vf.js attacks && npm run evals` (Docker Desktop, Linux containers, no key). Both exit 0.
 
-## Open Limits
-- No real model call made. macOS rooms unverified. Real signal interrupt of a live run unverified.
-- Proxy does not inspect request bodies: provider-side web tools are an egress route (from PR #2, code reading, `SPEC.md` §8 limit 11). Needs a Chief ruling on a follow-up.
-- Low risk can never pass (`SPEC.md` §4). "User-reported slip" trigger not built. Codex adapter not implemented.
-- Earlier limits stand (`SPEC.md` §8).
+## For QA
+- `tests/holdout/pr1-holdout.test.ts` changed: the stub exit-2 case is now `vf attacks --skip` -> exit 1 (no stub is left).
+- Guard-off code must stay unreachable from `vf run`: check the import boundary test and that no flag or env var switches a guard.
+- Attack limits: A04/A07/A09 use Builder rooms only; A08 reaches the host by name only; A11 allows one call of overshoot; A06 assumes the store's public key cannot be replaced.
 
-## Open Follow-Ups (non-blocking)
-- Replay scaling/parallelization (261.9 s vs 250 s trigger on the 20-test case).
-- Load sensitivity of `pr1-holdout` and `record-bundle` byte-flip, DPAPI, and the two timing cases above.
-- Visible checks through the harness, Python judge image, digest-pinned images, Windows symlink patches.
+## Open follow-ups (non-blocking)
+- N4: fail fast on non-TTY `vf run` before the Examiner call.
+- PR #2 host proxy: reject provider web-search/fetch tool payloads.
+- Replay scaling vs the 250 s trigger; dev-only `cross-spawn` lint advisory; `pr1-holdout` 30 s timeout under heavy load.
+- A07 does not cover Judge room reuse; A08 does not try a raw IP route.
 
 ## Next
-- Adversarial QA & Reviewer judges PR #10. Then PR #6 (`vf attacks`, evals) per `.factory/TASKS.md`.
+- Adversarial QA & Reviewer reviews PR #11.
+- Then Release, Infra & Showcase Engineer: diagram, showcase README, `CASE-STUDY.md`, public release packet.

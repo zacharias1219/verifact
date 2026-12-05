@@ -15,7 +15,7 @@ interface Section {
 
 function sections(p: TaskPayload): { head: [string, string][]; body: Section[] } {
   const attempts = `${p.attempts.length} of ${p.limits.maxAttempts}`;
-  const cost = `$${p.cost.spentUsd.toFixed(4)} of the $${p.limits.spendCapUsd} cap (estimate from reported token usage: ${p.cost.inputTokens} in, ${p.cost.outputTokens} out)${p.cost.capReached ? '; cap reached' : ''}`;
+  const cost = `$${p.cost.spentUsd.toFixed(4)} of the $${p.limits.spendCapUsd} cap (estimate from reported token usage: ${p.cost.inputTokens} in, ${p.cost.outputTokens} out)${p.cost.capReached ? '; cap reached' : ''}${p.cost.unmetered ? `; a model call could not be metered (${oneLine(p.cost.unmetered, 200)}), so the real spend may be higher` : ''}`;
   const head: [string, string][] = [
     ['Verdict', p.verdict],
     ['Reason', oneLine(p.reason, 600)],

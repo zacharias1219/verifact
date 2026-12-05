@@ -1,8 +1,8 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { VfError } from '../errors.js';
 import type { CommandRunner, ExecOptions } from '../util/exec.js';
+import { makeScratchDir, removeScratchDir } from '../util/scratch.js';
 import { safePath } from '../util/tar.js';
 import { EXACT_BYTES } from './apply.js';
 import type { Snapshot } from './snapshot.js';
@@ -28,7 +28,7 @@ const GIT_DIR = /(^|\/)\.git(\/|$)/i;
  * New files that are tool output or ignored by the starting commit's `.gitignore` files are left out and listed.
  */
 export async function extractPatch(o: { runner: CommandRunner; base: readonly TreeFile[]; head: readonly TreeFile[] }): Promise<{ patch: string; excluded: string[] }> {
-  const scratch = mkdtempSync(join(tmpdir(), 'vf-diff-'));
+  const scratch = makeScratchDir('vf-diff-');
   try {
     const gitDir = join(scratch, 'git');
     const run = async (args: string[], extra: ExecOptions = {}) => {
@@ -90,6 +90,6 @@ export async function extractPatch(o: { runner: CommandRunner; base: readonly Tr
     if (!Buffer.from(patch, 'utf8').equals(bytes)) throw new VfError('the patch changes text that is not valid UTF-8; VeriFact cannot carry it without altering it');
     return { patch, excluded: [...excluded].sort() };
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    removeScratchDir(scratch);
   }
 }

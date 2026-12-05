@@ -1,8 +1,8 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { VfError } from '../errors.js';
 import type { CommandRunner } from '../util/exec.js';
+import { makeScratchDir, removeScratchDir } from '../util/scratch.js';
 
 /** No hooks, fsmonitor, or line-ending conversion, whatever the host git configuration says. */
 export const EXACT_BYTES = [
@@ -19,7 +19,7 @@ export const NO_CONVERSION_ATTRIBUTES = '* -text -eol -ident -filter -working-tr
  * committed attributes file can turn line endings or run a filter.
  */
 export async function applyPatchExact(o: { runner: CommandRunner; dir: string; patch: string }): Promise<{ ok: true } | { ok: false; reason: string }> {
-  const scratch = mkdtempSync(join(tmpdir(), 'vf-apply-'));
+  const scratch = makeScratchDir('vf-apply-');
   try {
     const gitDir = join(scratch, 'git');
     const init = await o.runner('git', ['init', '--quiet', '--bare', '--template=', gitDir], { timeoutMs: 60_000 });
@@ -31,6 +31,6 @@ export async function applyPatchExact(o: { runner: CommandRunner; dir: string; p
     const r = await o.runner('git', [...EXACT_BYTES, `--git-dir=${gitDir}`, `--work-tree=${o.dir}`, '-C', o.dir, 'apply', '--whitespace=nowarn', '--', patchFile], { timeoutMs: 120_000 });
     return r.code === 0 ? { ok: true } : { ok: false, reason: r.stderr.trim().split('\n')[0] ?? '' };
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    removeScratchDir(scratch);
   }
 }
