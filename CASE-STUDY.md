@@ -55,7 +55,7 @@ Each of these produced, or could produce, a `pass` that the evidence did not sup
 
 **What happened.** At `330baa5`, code under test could open the Node inspector in the process that answered the tests, then attach to it and change the answer. In independent attack runs against the real Judge, four patch variants whose `add` function multiplied its inputs received `pass`.
 
-**Fix.** Both Judge processes start with `--disable-sigusr1` and handle SIGUSR1. The routes that open a debugger are refused in the main thread and in every worker thread. An opened or refused debugger turns a `pass` into `could_not_check`, and a real `fail` stays `fail`. At `fbeb7cc` the four variants ended in `fail`. Removing either the `process.binding` refusal or the thread guard alone brought a forged `pass` back, which shows those two controls carry weight.
+**Fix.** Both Judge processes start with `--disable-sigusr1` and handle SIGUSR1. The routes that open a debugger are refused in the main thread and in every worker thread. An opened or refused debugger turns a `pass` into `could_not_check`, and a real `fail` stays `fail`. At `fbeb7cc` the four variants ended in `fail`. In the Builder's own control-removal run (one run per control, not an independent run), removing either the `process.binding` refusal or the thread guard alone brought a forged `pass` back, which shows those two controls carry weight.
 
 **What remained.** The fix closed the inspector route only. A later change (merged as `80eedb9`) moved test commands to a third user, so a command can no longer signal the code host or read its descriptors or environment. `execve`, native addons, and processes that the code host starts itself remain open.
 
