@@ -89,8 +89,11 @@ Every slice follows strict TDD (write failing tests first, verify failure, imple
 - **Separate tracked follow-ups:** PR #2 host credential proxy inspecting/rejecting direct API web-search/fetch tool payloads; N4 fail-fast on non-TTY before Examiner; dev-only `cross-spawn` lint advisory.
 
 ## PR #6: 11 Automated TDD Attack Tests (`vf attacks`), Golden Eval Benchmark Suite & Showcase Kit
-- **Branch:** `feat/pr6-attacks-evals-showcase`
+- **Branch:** `feat/pr6-attacks-evals` (code and evals; the showcase deliverable below is the next slice, owned by the Release, Infra & Showcase Engineer)
 - **Depends on:** PR #5
+- **Built in this branch:** `vf attacks` (AC-9), `npm run evals` (12 scenarios), PR #10 follow-ups N1 to N3. Review state and checks are in `HANDOFF.md`.
+- **Not measured:** real model cost and human review time (the evals script the agent and the person).
+- **Follow-ups seen while building:** A07 does not cover Judge room reuse; A08 does not try a raw IP route.
 - **Deliverables:**
   - `vf attacks` suite implementing all 11 adversarial safety attack tests (proving each attack succeeds when its defense is toggled off in test harness mode and is blocked `11/11` in production mode).
   - Golden Eval Benchmark Suite (`evals/run-evals.ts`) running 12 repeatable scenarios and measuring cheating block rate, verdict accuracy, Judge latency overhead, cost per run, and review time.

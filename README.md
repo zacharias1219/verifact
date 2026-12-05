@@ -17,7 +17,7 @@ In development, with no release. `vf run` completes the task loop against a scri
 | Commands outside the code host (PR #5 slice 2) | Merged in PR #8 with a QA PASS on `240db8c` |
 | Evidence rule and empty-workspace run (PR #5 slice 3) | Merged in PR #9 with a QA PASS on `6916842` |
 | `vf run`, `vf apply`, `vf list`, `vf inspect`, proof page, candidate checks | Built; review state is in `.factory/HANDOFF.md` |
-| `vf attacks`, golden eval suite | Planned |
+| `vf attacks` (11 safety attacks), golden eval suite (`npm run evals`) | Built in PR #6; review state is in `.factory/HANDOFF.md` |
 
 Before the PR #4 merge, the live Docker suite at `81ed588` recorded 1,445 passed and 3 skipped on Windows 11. These are the project's own tests. At `fbeb7cc`, the PR #5 head, QA recorded 1,504 passed, 17 skipped and 0 failed in one full live run. The independent attack pass covers the inspector route only (see the security model below).
 
@@ -76,6 +76,23 @@ A requirement that fails with an assertion in two or more attempts of a task is 
 | Failure | `JOURNEY FAILED` with the reason, exit 1. If Docker is not reachable, start Docker Desktop and run `node dist/bin/vf.js doctor` |
 | Evidence | The folder printed at the end: `journey.log`, the fixture repository, and the signed records |
 | Cleanup | Delete that folder. The agent image stays for the next run; remove it with `docker rmi verifact/claude-code:2.1.336` |
+
+## Safety attacks and evals
+
+| | |
+|---|---|
+| Environment | Windows 11, Node 22 or later, Git, Docker Desktop running Linux containers; network access for the first image pull |
+| Start | `npm ci`, `npm run build`, then `node dist/bin/vf.js attacks`, then `npm run evals` (`npm run evals -- --repeat 1` for one run of each scenario) |
+| Ready when | The first attack line (`A01 ...`) or scenario line (`1/3 low-docs ...`) is printed |
+| Fixture | Temporary repositories and judge stores made by each run, a scripted coding agent and Examiner, and a stand-in model API on `127.0.0.1`. No model is called and your judge store is not used |
+| Expected | `11/11 attacks blocked, 0 room(s) or network(s) left behind: PASS`, exit 0. The evals print `Result: **PASS**`, exit 0 |
+| Failure | An attack ends as `BREACHED` (it worked against the shipped guard), `VACUOUS` (it did not work even without the guard, so it proves nothing) or `ERROR` (a fault). Any of these exits 1 |
+| Evidence | The console output, and `evals/results/summary.md` and `summary.json` |
+| Cleanup | Each run removes its rooms and temp folders, also on Ctrl+C. The image `node:22-alpine` stays |
+
+Each attack runs twice: first with its one guard removed inside the test harness, then as shipped. It counts as blocked only if it worked the first time and not the second. The product has no flag or environment variable that removes a guard.
+
+What the attacks do not show: each covers one route against one rule, not every route. The room attacks on reuse, mounts, SSH and shared skills use Builder rooms. The network attack reaches the host by name, not by raw address. The spend cap admits one model call of overshoot. The record attack assumes the attacker cannot replace the public key in your judge store.
 
 ## Security model & known limitations
 

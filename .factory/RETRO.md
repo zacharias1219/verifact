@@ -52,3 +52,7 @@
 - **Cost & Friction:** 0 Claude quota exhaustions; 0 owner prompts needed for QA dispatch or merge; 3 early Builder unit runs hit 30 s timeouts on 13% battery (clean on mains power). Token usage `unknown`.
 - **Anti-Bloat Verdict:** Clean first-pass run — no new global `coding-standards.md` rule added (10/35 active). Small non-blocking QA findings (N1 filename-space risk separator, N2 timeout-vs-spend message, N3 Ctrl+C temp cleanup) routed into PR #6; pre-existing PR #2 proxy payload-inspection gap tracked separately in `TASKS.md`.
 - **Evidence:** `Shared/Divisions/portfolio-projects/qa-attacks/verifact-pr10/EVIDENCE.md`.
+
+## Build Note: PR #6 code and evals (2026-12-05, Lead Builder)
+- **Observed:** the first live A03 and A08 scored a socket timeout as "blocked", which coding standard 10 forbids. Caught in the Builder self-check before the PR; fixed by waiting for the definite DNS error and refusing a timeout as an attempt. Evidence: `.factory/TRACE-LOG.jsonl` (last line).
+- **Proposed (status: proposed):** when a test treats "nothing arrived" as success, require a definite error from the attempting side. Success measure: no QA strike for timeout-as-evidence on the next security slice. Owner: Lead Builder; check: independent QA. Rollback: delete this note.
