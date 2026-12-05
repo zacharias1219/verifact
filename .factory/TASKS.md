@@ -89,12 +89,11 @@ Every slice follows strict TDD (write failing tests first, verify failure, imple
 - **Separate tracked follow-ups:** PR #2 host credential proxy inspecting/rejecting direct API web-search/fetch tool payloads; N4 fail-fast on non-TTY before Examiner; dev-only `cross-spawn` lint advisory.
 
 ## PR #6: 11 Automated TDD Attack Tests (`vf attacks`), Golden Eval Benchmark Suite & Showcase Kit
-- **Branch:** `feat/pr6-attacks-evals` (code and evals; the showcase deliverable below is the next slice, owned by the Release, Infra & Showcase Engineer)
-- **Depends on:** PR #5
-- **Built in this branch (GitHub PR #11):** `vf attacks` (AC-9), `npm run evals` (12 scenarios), PR #10 follow-ups N1 to N3. Review state and checks are in `HANDOFF.md`.
-- **Not measured:** real model cost and human review time (the evals script the agent and the person).
-- **Follow-ups seen while building:** A07 does not cover Judge room reuse; A08 does not try a raw IP route.
-- **Deliverables:**
-  - `vf attacks` suite implementing all 11 adversarial safety attack tests (proving each attack succeeds when its defense is toggled off in test harness mode and is blocked `11/11` in production mode).
-  - Golden Eval Benchmark Suite (`evals/run-evals.ts`) running 12 repeatable scenarios and measuring cheating block rate, verdict accuracy, Judge latency overhead, cost per run, and review time.
-  - Excalidraw architecture diagram, hype-free `README.md` (with 10-minute quickstart and custom check/agent plugin guide), and `CASE-STUDY.md` conforming to `constitution.md` writing rules.
+- **Branch (code & evals):** `feat/pr6-attacks-evals` off `3647919` (merged and deleted).
+- **Status (2026-12-05, code & evals):** done. PR #11 passed QA on `b7a42a1` (0 strikes, `pullrequestreview-6201224563`) and auto-merged into `main` at `bc729e5` (`vf attacks` 11/11, 12-scenario evals 36/36, N1–N3 fixed).
+- **Not measured:** real model cost, human review time, p95/schema rate, and macOS rooms (evals use a scripted agent and stand-in model).
+- **Non-blocking follow-ups (from PR #11 QA):** A08 proxy routes guard-off control; fresh-room/by-address tests for A07/A08; pre-existing `sign_in`/`sign_up` path globs rate Normal; add p95/schema rate to evals before any p95 claim; interrupted `vf run` record.
+- **Remaining PR #6 slice (Showcase & Public Release Packet, on-demand Release, Infra & Showcase Engineer):**
+  - Excalidraw architecture diagram, hype-free `README.md` (with 10-minute quickstart and custom check/agent plugin guide), `CASE-STUDY.md` conforming to `constitution.md` writing rules and strictly citing measured numbers from `bc729e5`, rollback plan, and Launch Asset Pack for Richard's explicit public-release approval gate.
+- **Showcase slice status (2026-12-05):** built on `feat/pr6-showcase-release-packet` off `bc729e5` (GitHub PR #12). Open, awaiting independent review and Richard's release approval. Not merged. Checks are in `HANDOFF.md` and `docs/evidence/bc729e5/`.
+- **Release follow-up:** update the lockfile for the `cross-spawn` and `minimatch` advisories before a public flip.
