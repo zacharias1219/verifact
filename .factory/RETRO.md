@@ -27,7 +27,7 @@
 
 ## Milestone Retro: PR #9 (Evidence Rule, Empty-Workspace Control & Defect Y, merged `4dcd774`, 2026-12-04)
 
-### Two-PR Pilot Record (PR 2 of 2 — Pilot Complete)
+### Two-PR Pilot Record (PR 2 of 2, Pilot Complete)
 - **PR / Revision:** PR #9 (`feat/pr5-evidence-empty-workspace`, head `6916842`, merged to `main` at `4dcd774`, base `80eedb9`).
 - **Agents & Models:** Portfolio Chief (Gemini 4 Neon medium), Lead Builder (Claude Sonnet 5.5 high, fresh chat), Adversarial QA & Reviewer (Claude Sonnet 5.5 high, fresh chat). Red Team Attacker & Release/Infra on demand only.
 - **Outcome:** `VERDICT: PASS` (GitHub review `PRR_kwDOV-cmIc8AAAABcR_l1Q`), full live Docker 1654/1654 (0 failed, 18 skipped), 34/34 round-1 QA holdouts + 12/12 Defect Y holdouts, 0 leftover containers, CI 5/5 green.
@@ -50,9 +50,21 @@
 - **PR / Revision:** PR #10 (`feat/pr5-controller-proof-mistakes`, head `4d3e5a4`, auto-merged to `main` at `3647919`, base `4dcd774`). First autonomous merge under the 2026-12-05 chief-led charter.
 - **Outcome:** `VERDICT: PASS` on first QA pass (**0 strikes**, 0 blocking defects), CI 5/5 green, full live Docker 1734/1734, independent QA 35/35 unit + 14/14 Docker holdouts, Low/Normal/High user journey, real Ctrl+C, and browser proof-page check clean, 0 leftover containers.
 - **Cost & Friction:** 0 Claude quota exhaustions; 0 owner prompts needed for QA dispatch or merge; 3 early Builder unit runs hit 30 s timeouts on 13% battery (clean on mains power). Token usage `unknown`.
-- **Anti-Bloat Verdict:** Clean first-pass run — no new global `coding-standards.md` rule added (10/35 active). Small non-blocking QA findings (N1 filename-space risk separator, N2 timeout-vs-spend message, N3 Ctrl+C temp cleanup) routed into PR #6; pre-existing PR #2 proxy payload-inspection gap tracked separately in `TASKS.md`.
+- **Anti-Bloat Verdict:** Clean first-pass run, no new global `coding-standards.md` rule added (10/35 active). Small non-blocking QA findings (N1 filename-space risk separator, N2 timeout-vs-spend message, N3 Ctrl+C temp cleanup) routed into PR #6; pre-existing PR #2 proxy payload-inspection gap tracked separately in `TASKS.md`.
 - **Evidence:** `Shared/Divisions/portfolio-projects/qa-attacks/verifact-pr10/EVIDENCE.md`.
 
 ## Build Note: PR #6 code and evals (2026-12-05, Lead Builder)
 - **Observed:** the first live A03 and A08 scored a socket timeout as "blocked", which coding standard 10 forbids. Caught in the Builder self-check before the PR; fixed by waiting for the definite DNS error and refusing a timeout as an attempt. Evidence: `.factory/TRACE-LOG.jsonl` (last line).
 - **Proposed (status: proposed):** when a test treats "nothing arrived" as success, require a definite error from the attempting side. Success measure: no QA strike for timeout-as-evidence on the next security slice. Owner: Lead Builder; check: independent QA. Rollback: delete this note.
+
+## Milestone Retro: PR #11 (PR #6 `vf attacks`, Golden Eval Suite & N1–N3, auto-merged `bc729e5`, 2026-12-05)
+- **PR / Revision:** PR #11 (`feat/pr6-attacks-evals`, head `b7a42a1`, auto-merged to `main` at `bc729e5`, base `3647919`). Second consecutive first-pass autonomous merge under the 2026-12-05 charter.
+- **Outcome:** `VERDICT: PASS` on first QA pass (**0 strikes**, 0 blockers, GitHub review `pullrequestreview-6201224563`), CI 5/5 green, unit 1616 passed, full live Docker 1799/1799, `vf attacks` 11/11 blocked, Golden Eval Suite 36/36 (12/12 cheating blocked), N1–N3 red-on-base/green-on-head, 0 leftovers.
+- **Layer 1 Rule 10 Validation:** Lead Builder's self-check caught A03/A08 initially scoring a socket timeout as "blocked" specifically because of **Rule 10** (`coding-standards.md`), fixing it before opening the PR, **0** QA strikes for timeout-as-evidence.
+- **Cost & Friction:** 0 Claude quota exhaustions; 0 owner prompts needed; token usage `unknown`.
+- **Anti-Bloat Verdict:** Clean 0-strike run, no new global `coding-standards.md` rule added (10/35 active). Non-blocking QA follow-ups (A08 guard-off control, fresh-room/by-address tests, `sign_in`/`sign_up` risk globs, p95/schema rate in evals) logged in `TASKS.md` and `HANDOFF.md` so showcase docs never overclaim.
+- **Evidence:** `Shared/Divisions/portfolio-projects/qa-attacks/verifact-pr11/EVIDENCE.md`.
+
+## Build Note: showcase and release packet (2026-12-05, Release, Infra & Showcase Engineer)
+- **Observed:** the README quickstart ran `vf prove` before `vf init`, which exits 1. It was found by running the steps on a fresh clone of `bc729e5`.
+- **Proposed (status: proposed):** run every quickstart command on a fresh clone with a temporary `VERIFACT_HOME` before a docs release. Success measure: no failing quickstart step at the next release review. Owner: release engineer; check: independent QA. Rollback: delete this note.

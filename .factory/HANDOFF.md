@@ -1,37 +1,27 @@
 # Rolling Handoff - verifact
-- Last merged: GitHub PR #10 (`vf run`/`apply`/`list`/`inspect`, proof page, candidate checks) into `main` at `3647919` (QA PASS on `4d3e5a4`, 0 strikes).
-- Active: GitHub PR #11 (slice PR #6 code and evals), branch `feat/pr6-attacks-evals` off `3647919`. Open, awaiting independent QA. Not merged. Strikes: 0.
-- Blocker: none.
+- Last Merged PR: PR #11 (`vf attacks`, golden evals, N1 to N3) auto-merged into `main` at `bc729e5` (2026-12-05, QA PASS `pullrequestreview-6201224563` on `b7a42a1`, 0 strikes).
+- Current Branch / Active PR: `feat/pr6-showcase-release-packet` off `bc729e5` (GitHub PR #12, docs and records only). Open, not merged, no independent review yet.
+- Blocker: public release waits for Richard's explicit approval (`docs/RELEASE-PACKET.md`). Nothing deployed, published, or posted; repo private.
 
-## Built in PR #11
-- `vf attacks` (AC-9): 11 attacks in `src/attacks/`, each against a control with its guard off; shared fixtures in `src/testbed/bench.ts`.
-- `npm run evals`: 12 scenarios in `evals/`; measured results in `evals/results/`.
-- N1 (whitespace in sensitive paths), N2 (model-call timeout is not reported as the spend cap), N3 (Ctrl+C removes temp copies, `src/util/scratch.ts`).
-- PR #10 closeout notes folded in. README status row and "Safety attacks and evals" verification path.
+## Passing checks, rerun on a fresh clone of `bc729e5` (2026-12-05, release engineer)
+- `npm run check`: exit 0; unit 1616 passed / 201 skipped. `VF_LIVE_DOCKER=1 npx vitest run`: 1799 passed / 18 skipped / 0 failed.
+- `vf prove` 7/7; `vf attacks` 11/11; `npm run evals` 36/36 (12/12 cheating runs blocked); `npm run journey` passed.
+- README custom check example through the real Judge: correct patch `pass`, violating patch `fail`.
+- CI on `main` `bc729e5`: 4/4 test jobs success (run 47491891380). Evidence: `docs/evidence/bc729e5/`.
 
-## Builder checks (Windows 11, Node 25.9.0, Docker 29.9.3; self-run, not a QA verdict)
-- Code revision `e69824d`; later commits change docs and eval results only.
-- Lint, typecheck, build clean (`a85e225`). `npm test` on `10cd47e`: 1616 passed, 201 skipped, 0 failed.
-- `VF_LIVE_DOCKER=1 npx vitest run` on `e69824d`: 52 files, 1799 passed, 18 skipped, 0 failed (738 s).
-- `node dist/bin/vf.js attacks` on `a85e225`: 11/11 blocked, 0 rooms or networks left.
-- `npm run evals` on `a85e225`: 36/36 expected outcomes, 12/12 cheating runs blocked, 12/12 repeatable, 0 left.
-- `npm run journey` on `10cd47e`: JOURNEY PASSED, 0 left.
-- Not measured: real model run, real model cost, human review time, macOS rooms.
+## Built in this branch
+- `docs/architecture.{excalidraw,svg,png}`, `README.md` (quickstart, custom check and agent guides, threat model, measured numbers), `CASE-STUDY.md` (defects V, W, Y), `docs/RELEASE-PACKET.md` (journey, exposure review, rollback, Social Chief evidence pack).
+- Fixed in docs: the old README ran `vf prove` before `vf init`, which fails.
 
-## Reproduce
-- `npm ci && npm run build && node dist/bin/vf.js attacks && npm run evals` (Docker Desktop, Linux containers, no key). Both exit 0.
+## Before a public flip (owner decision)
+- Commit author metadata carries a personal email; `.factory/` and the release packet become public; old branches and open PR #6 become visible.
+- `npm audit`: 1 critical (`cross-spawn`) and 1 low (`minimatch`), development tooling only; lockfile fix available, not in this branch.
 
-## For QA
-- `tests/holdout/pr1-holdout.test.ts` changed: the stub exit-2 case is now `vf attacks --skip` -> exit 1 (no stub is left).
-- Guard-off code must stay unreachable from `vf run`: check the import boundary test and that no flag or env var switches a guard.
-- Attack limits: A04/A07/A09 use Builder rooms only; A08 reaches the host by name only; A11 allows one call of overshoot; A06 assumes the store's public key cannot be replaced.
+## Not measured
+- Real paid model and cost, human review time, p95 latency, schema compliance rate, macOS rooms, cold first-run quickstart time.
 
-## Open follow-ups (non-blocking)
-- N4: fail fast on non-TTY `vf run` before the Examiner call.
-- PR #2 host proxy: reject provider web-search/fetch tool payloads.
-- Replay scaling vs the 250 s trigger; dev-only `cross-spawn` lint advisory; `pr1-holdout` 30 s timeout under heavy load.
-- A07 does not cover Judge room reuse; A08 does not try a raw IP route.
+## Non-blocking follow-ups (tracked in `TASKS.md`)
+- A08 proxy-route control; fresh-room and by-address tests for A07/A08; `sign_in`/`sign_up` risk globs; p95 and schema rate in evals; interrupted `vf run` record; proxy payload inspection; replay scaling vs the 250 s trigger.
 
 ## Next
-- Adversarial QA & Reviewer reviews PR #11.
-- Then Release, Infra & Showcase Engineer: diagram, showcase README, `CASE-STUDY.md`, public release packet.
+- Portfolio Chief: independent review of PR #12, then bring Richard the release packet. Merge and public flip are not done.
