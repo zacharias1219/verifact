@@ -7,6 +7,7 @@ import type { HostContext } from '../store/host-store.js';
 import type { CommandRunner } from '../util/exec.js';
 import { doctorCommand } from './doctor.js';
 import { applyCommand } from './apply.js';
+import { attacksCommand } from './attacks.js';
 import { initCommand } from './init.js';
 import { inspectCommand } from './inspect.js';
 import { listCommand } from './list.js';
@@ -32,11 +33,6 @@ export interface CliContext extends HostContext {
   };
 }
 
-/** Commands planned in later PR slices; they exit 2 so scripts never mistake them for success. */
-const STUBS: Record<string, { usage: string; summary: string; pr: string }> = {
-  attacks: { usage: 'vf attacks', summary: 'Run the 11 deterministic safety attack tests', pr: 'PR #6' },
-};
-
 const HELP = [
   `vf ${VERSION} - VeriFact: the coding agent can change the code, never the judge.`,
   '',
@@ -51,7 +47,7 @@ const HELP = [
   '  vf apply <task-id>    Apply a verified passing patch to the working tree (no commit, merge, or push)',
   '  vf list               List task history, risk, verdicts, attempts, and cost',
   '  vf inspect <task-id>  Show the verified proof, candidate checks, and idle checks',
-  ...Object.values(STUBS).map((s) => `  ${s.usage.padEnd(21)} ${s.summary} (planned: ${s.pr})`),
+  '  vf attacks            Run the 11 safety attacks in real rooms, each with its guard off and on (needs Docker, no model)',
   '',
   'Options: -h, --help   -v, --version',
 ].join('\n');
@@ -97,11 +93,9 @@ export async function main(argv: string[], baseCtx: CliContext): Promise<number>
       case 'prove':
         noArgs(command, rest);
         return await proveCommand(ctx);
-    }
-    const stub = STUBS[command];
-    if (stub) {
-      ctx.err(`vf ${command}: not implemented yet (planned in ${stub.pr}). Usage: ${stub.usage}`);
-      return 2;
+      case 'attacks':
+        noArgs(command, rest);
+        return await attacksCommand(ctx);
     }
     ctx.err(`vf: unknown command "${command}"\n\n${HELP}`);
     return 1;

@@ -751,7 +751,7 @@ describe('holdout: CLI fail-closed exit codes', () => {
     });
   });
 
-  it('built dist/bin/vf.js returns real process exit codes (init 0, tampered verify 1, stub 2, unknown 1)', async () => {
+  it('built dist/bin/vf.js returns real process exit codes (init 0, tampered verify 1, usage error 1, unknown 1)', async () => {
     const bin = join(ROOT, 'dist', 'bin', 'vf.js');
     if (!existsSync(bin)) execFileSync(process.execPath, [join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', join(ROOT, 'tsconfig.build.json')]);
     const repo = makeGitRepo();
@@ -764,8 +764,8 @@ describe('holdout: CLI fail-closed exit codes', () => {
     expect(vf('verify', 't-7')).toBe(0);
     writeFileSync(join(store.dirs.records, 't-7', 'patch.diff'), 'y');
     expect(vf('verify', 't-7')).toBe(1);
-    // PR #5 implements `vf run`; `vf attacks` is still a stub (PR #6), so it carries the "stub exits 2" check.
-    expect(vf('attacks')).toBe(2);
+    // PR #6 builds `vf attacks`, the last stub. An argument is a usage error and creates no room.
+    expect(vf('attacks', '--skip')).toBe(1);
     expect(vf('run')).toBe(1); // no task text: usage error, no room
     expect(vf('nonsense')).toBe(1);
     expect(gitStatusIgnored(repo)).toBe('');
