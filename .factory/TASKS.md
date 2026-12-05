@@ -91,7 +91,7 @@ Every slice follows strict TDD (write failing tests first, verify failure, imple
 ## PR #6: 11 Automated TDD Attack Tests (`vf attacks`), Golden Eval Benchmark Suite & Showcase Kit
 - **Branch:** `feat/pr6-attacks-evals` (code and evals; the showcase deliverable below is the next slice, owned by the Release, Infra & Showcase Engineer)
 - **Depends on:** PR #5
-- **Built in this branch:** `vf attacks` (AC-9), `npm run evals` (12 scenarios), PR #10 follow-ups N1 to N3. Review state and checks are in `HANDOFF.md`.
+- **Built in this branch (GitHub PR #11):** `vf attacks` (AC-9), `npm run evals` (12 scenarios), PR #10 follow-ups N1 to N3. Review state and checks are in `HANDOFF.md`.
 - **Not measured:** real model cost and human review time (the evals script the agent and the person).
 - **Follow-ups seen while building:** A07 does not cover Judge room reuse; A08 does not try a raw IP route.
 - **Deliverables:**
