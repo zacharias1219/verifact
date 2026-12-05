@@ -19,5 +19,5 @@
     "rootDir": ".",
     "outDir": "dist"
   },
-  "include": ["bin/**/*.ts", "src/**/*.ts", "tests/**/*.ts", "vitest.config.ts"]
+  "include": ["bin/**/*.ts", "src/**/*.ts", "tests/**/*.ts", "evals/**/*.ts", "vitest.config.ts"]
 }
